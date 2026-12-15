@@ -226,10 +226,20 @@ public class {class_name} : AssetPostprocessor
         return false;
     }}
 
-    private static bool MatchesTexRole(string fileName, out bool isNormal, out bool isLinearData)
+    private static bool IsVfxLikeMaterial(MaterialSpec spec)
+    {{
+        if (spec == null || !spec.IsTransparent)
+            return false;
+        bool hasEm = spec.EmStrength >= 0.5f &&
+            (spec.EmR > 0.001f || spec.EmG > 0.001f || spec.EmB > 0.001f || !string.IsNullOrEmpty(spec.EmissiveTex));
+        return hasEm;
+    }}
+
+    private static bool MatchesTexRole(string fileName, out bool isNormal, out bool isLinearData, out bool isAlphaColor)
     {{
         isNormal = false;
         isLinearData = false;
+        isAlphaColor = false;
         if (string.IsNullOrEmpty(fileName))
             return false;
         foreach (MaterialSpec spec in MaterialSpecs)
@@ -248,19 +258,25 @@ public class {class_name} : AssetPostprocessor
                 isLinearData = true;
                 return true;
             }}
+            if ((spec.IsTransparent || spec.IsAlphaClip) &&
+                !string.IsNullOrEmpty(spec.BaseTex) &&
+                string.Equals(spec.BaseTex, fileName, StringComparison.OrdinalIgnoreCase))
+            {{
+                isAlphaColor = true;
+            }}
         }}
-        return false;
+        return isAlphaColor;
     }}
 
-    // Automatically configure NormalMap and Linear (non-sRGB) data maps for extracted textures
+    // Automatically configure NormalMap, Linear data maps, and alphaIsTransparency for extracted textures
     private void OnPreprocessTexture()
     {{
         if (MaterialSpecs.Length == 0 || string.IsNullOrEmpty(assetPath))
             return;
 
         string fileName = Path.GetFileName(assetPath);
-        bool isNormal, isLinearData;
-        if (!MatchesTexRole(fileName, out isNormal, out isLinearData))
+        bool isNormal, isLinearData, isAlphaColor;
+        if (!MatchesTexRole(fileName, out isNormal, out isLinearData, out isAlphaColor))
             return;
 
         string texDir = Path.GetDirectoryName(assetPath);
@@ -283,6 +299,11 @@ public class {class_name} : AssetPostprocessor
         {{
             texImporter.sRGBTexture = false;
             texImporter.alphaSource = TextureImporterAlphaSource.FromInput;
+        }}
+        else if (isAlphaColor && !texImporter.alphaIsTransparency)
+        {{
+            texImporter.alphaSource = TextureImporterAlphaSource.FromInput;
+            texImporter.alphaIsTransparency = true;
         }}
     }}
 
@@ -426,7 +447,7 @@ public class {class_name} : AssetPostprocessor
         return Shader.Find("Standard");
     }}
 
-    private static Texture2D LoadModelTexture(string fbxDir, string stem, string texFileName, bool isNormal, bool isLinearData)
+    private static Texture2D LoadModelTexture(string fbxDir, string stem, string texFileName, bool isNormal, bool isLinearData, bool isAlphaColor = false)
     {{
         if (string.IsNullOrEmpty(texFileName))
             return null;
@@ -455,6 +476,12 @@ public class {class_name} : AssetPostprocessor
                 {{
                     ti.sRGBTexture = false;
                     ti.alphaSource = TextureImporterAlphaSource.FromInput;
+                    changed = true;
+                }}
+                else if (isAlphaColor && !ti.alphaIsTransparency)
+                {{
+                    ti.alphaSource = TextureImporterAlphaSource.FromInput;
+                    ti.alphaIsTransparency = true;
                     changed = true;
                 }}
                 if (changed)
@@ -549,7 +576,7 @@ public class {class_name} : AssetPostprocessor
                 if (mat.shader != litShader)
                     mat.shader = litShader;
 
-                Texture2D baseTex = LoadModelTexture(fbxDir, stem, spec.BaseTex, false, false);
+                Texture2D baseTex = LoadModelTexture(fbxDir, stem, spec.BaseTex, false, false, spec.IsTransparent || spec.IsAlphaClip);
                 Texture2D normalTex = LoadModelTexture(fbxDir, stem, spec.NormalTex, true, false);
                 Texture2D metSmoothTex = LoadModelTexture(fbxDir, stem, spec.MetallicSmoothTex, false, true);
                 Texture2D occTex = LoadModelTexture(fbxDir, stem, spec.OcclusionTex, false, true);
@@ -624,6 +651,7 @@ public class {class_name} : AssetPostprocessor
                 }}
 
                 // Transparent / AlphaClip / Opaque surface setup
+                bool isVfxLike = IsVfxLikeMaterial(spec);
                 if (spec.IsTransparent)
                 {{
                     if (isUrp)
@@ -631,6 +659,9 @@ public class {class_name} : AssetPostprocessor
                         if (mat.HasProperty("_Surface")) mat.SetFloat("_Surface", 1f);
                         if (mat.HasProperty("_Blend")) mat.SetFloat("_Blend", 0f);
                         if (mat.HasProperty("_AlphaClip")) mat.SetFloat("_AlphaClip", 0f);
+                        // CRITICAL for URP 14+: disable PreserveSpecular so URP does NOT force
+                        // _ALPHAPREMULTIPLY_ON + _SrcBlend=One (which causes HDR emission to blow out alpha edges!)
+                        if (mat.HasProperty("_BlendModePreserveSpecular")) mat.SetFloat("_BlendModePreserveSpecular", 0f);
                         if (mat.HasProperty("_SrcBlend")) mat.SetInt("_SrcBlend", (int)BlendMode.SrcAlpha);
                         if (mat.HasProperty("_DstBlend")) mat.SetInt("_DstBlend", (int)BlendMode.OneMinusSrcAlpha);
                         if (mat.HasProperty("_SrcBlendAlpha")) mat.SetInt("_SrcBlendAlpha", (int)BlendMode.One);
@@ -638,16 +669,35 @@ public class {class_name} : AssetPostprocessor
                         if (mat.HasProperty("_ZWrite")) mat.SetInt("_ZWrite", 0);
                         mat.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
                         mat.DisableKeyword("_ALPHATEST_ON");
+                        mat.DisableKeyword("_ALPHAPREMULTIPLY_ON");
+                        mat.DisableKeyword("_ALPHAMODULATE_ON");
+                        if (isVfxLike)
+                        {{
+                            if (mat.HasProperty("_SpecularHighlights")) mat.SetFloat("_SpecularHighlights", 0f);
+                            if (mat.HasProperty("_EnvironmentReflections")) mat.SetFloat("_EnvironmentReflections", 0f);
+                            if (mat.HasProperty("_ReceiveShadows")) mat.SetFloat("_ReceiveShadows", 0f);
+                            mat.EnableKeyword("_SPECULARHIGHLIGHTS_OFF");
+                            mat.EnableKeyword("_ENVIRONMENTREFLECTIONS_OFF");
+                            mat.EnableKeyword("_RECEIVE_SHADOWS_OFF");
+                        }}
                     }}
                     else if (!isHdrp)
                     {{
-                        if (mat.HasProperty("_Mode")) mat.SetFloat("_Mode", 3f);
+                        // Built-in Standard: Mode 2 = Fade (SrcAlpha / OneMinusSrcAlpha), avoiding Mode 3 Premultiply emission blowout
+                        if (mat.HasProperty("_Mode")) mat.SetFloat("_Mode", 2f);
                         if (mat.HasProperty("_SrcBlend")) mat.SetInt("_SrcBlend", (int)BlendMode.SrcAlpha);
                         if (mat.HasProperty("_DstBlend")) mat.SetInt("_DstBlend", (int)BlendMode.OneMinusSrcAlpha);
                         if (mat.HasProperty("_ZWrite")) mat.SetInt("_ZWrite", 0);
                         mat.DisableKeyword("_ALPHATEST_ON");
                         mat.EnableKeyword("_ALPHABLEND_ON");
                         mat.DisableKeyword("_ALPHAPREMULTIPLY_ON");
+                        if (isVfxLike)
+                        {{
+                            if (mat.HasProperty("_SpecularHighlights")) mat.SetFloat("_SpecularHighlights", 0f);
+                            if (mat.HasProperty("_GlossyReflections")) mat.SetFloat("_GlossyReflections", 0f);
+                            mat.EnableKeyword("_SPECULARHIGHLIGHTS_OFF");
+                            mat.EnableKeyword("_GLOSSYREFLECTIONS_OFF");
+                        }}
                     }}
                     mat.SetOverrideTag("RenderType", "Transparent");
                     mat.renderQueue = (int)RenderQueue.Transparent;
@@ -661,6 +711,7 @@ public class {class_name} : AssetPostprocessor
                         if (mat.HasProperty("_Cutoff")) mat.SetFloat("_Cutoff", spec.AlphaCutoff);
                         mat.EnableKeyword("_ALPHATEST_ON");
                         mat.DisableKeyword("_SURFACE_TYPE_TRANSPARENT");
+                        mat.DisableKeyword("_ALPHAPREMULTIPLY_ON");
                     }}
                     else if (!isHdrp)
                     {{
@@ -668,6 +719,7 @@ public class {class_name} : AssetPostprocessor
                         if (mat.HasProperty("_Cutoff")) mat.SetFloat("_Cutoff", spec.AlphaCutoff);
                         mat.EnableKeyword("_ALPHATEST_ON");
                         mat.DisableKeyword("_ALPHABLEND_ON");
+                        mat.DisableKeyword("_ALPHAPREMULTIPLY_ON");
                     }}
                     mat.SetOverrideTag("RenderType", "TransparentCutout");
                     mat.renderQueue = (int)RenderQueue.AlphaTest;
@@ -721,6 +773,64 @@ public class {class_name} : AssetPostprocessor
             return true;
         }}
         return false;
+    }}
+
+    private static bool ApplyVfxRendererSettings(GameObject root)
+    {{
+        if (root == null || MaterialSpecs.Length == 0)
+            return false;
+
+        HashSet<string> vfxMatNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (MaterialSpec spec in MaterialSpecs)
+        {{
+            if (IsVfxLikeMaterial(spec))
+            {{
+                vfxMatNames.Add(spec.Name);
+                vfxMatNames.Add(SanitizeFilePart(spec.Name));
+            }}
+        }}
+        if (vfxMatNames.Count == 0)
+            return false;
+
+        bool changed = false;
+        Renderer[] renderers = root.GetComponentsInChildren<Renderer>(true);
+        foreach (Renderer r in renderers)
+        {{
+            if (r == null)
+                continue;
+            Material[] mats = r.sharedMaterials;
+            if (mats == null || mats.Length == 0)
+                continue;
+
+            bool hasAnyMat = false;
+            bool allVfx = true;
+            foreach (Material m in mats)
+            {{
+                if (m == null)
+                    continue;
+                hasAnyMat = true;
+                if (!vfxMatNames.Contains(m.name))
+                {{
+                    allVfx = false;
+                    break;
+                }}
+            }}
+
+            if (hasAnyMat && allVfx)
+            {{
+                if (r.shadowCastingMode != ShadowCastingMode.Off)
+                {{
+                    r.shadowCastingMode = ShadowCastingMode.Off;
+                    changed = true;
+                }}
+                if (r.receiveShadows)
+                {{
+                    r.receiveShadows = false;
+                    changed = true;
+                }}
+            }}
+        }}
+        return changed;
     }}
 
     private static void SyncAnimatorAndPrefab(string fbxAssetPath, bool rebuildStatesInPlace)
@@ -850,6 +960,7 @@ public class {class_name} : AssetPostprocessor
                     if (animator == null)
                         animator = instance.AddComponent<Animator>();
                     animator.runtimeAnimatorController = controller;
+                    ApplyVfxRendererSettings(instance);
                     PrefabUtility.SaveAsPrefabAsset(instance, prefabPath);
                     modified = true;
                 }}
@@ -861,17 +972,28 @@ public class {class_name} : AssetPostprocessor
             else
             {{
                 Animator prefabAnim = existingPrefab.GetComponent<Animator>();
-                if (prefabAnim == null || prefabAnim.runtimeAnimatorController == null)
+                bool needAnimFix = (prefabAnim == null || prefabAnim.runtimeAnimatorController == null);
+                if (needAnimFix || rebuildStatesInPlace)
                 {{
                     GameObject contents = PrefabUtility.LoadPrefabContents(prefabPath);
                     try
                     {{
-                        Animator anim = contents.GetComponent<Animator>();
-                        if (anim == null)
-                            anim = contents.AddComponent<Animator>();
-                        anim.runtimeAnimatorController = controller;
-                        PrefabUtility.SaveAsPrefabAsset(contents, prefabPath);
-                        modified = true;
+                        bool prefabChanged = false;
+                        if (needAnimFix)
+                        {{
+                            Animator anim = contents.GetComponent<Animator>();
+                            if (anim == null)
+                                anim = contents.AddComponent<Animator>();
+                            anim.runtimeAnimatorController = controller;
+                            prefabChanged = true;
+                        }}
+                        if (ApplyVfxRendererSettings(contents))
+                            prefabChanged = true;
+                        if (prefabChanged)
+                        {{
+                            PrefabUtility.SaveAsPrefabAsset(contents, prefabPath);
+                            modified = true;
+                        }}
                     }}
                     finally
                     {{

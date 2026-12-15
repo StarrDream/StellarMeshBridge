@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 5, 0, 0),
-    prodvers=(1, 5, 0, 0),
+    filevers=(1, 5, 1, 0),
+    prodvers=(1, 5, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -18,12 +18,12 @@ VSVersionInfo(
           [
             StringStruct(u'CompanyName', u'小梦 (QQ: 2649933509)'),
             StringStruct(u'FileDescription', u'3D 模型高保真转换工具（GLB/GLTF → Unity/UE/Godot FBX）'),
-            StringStruct(u'FileVersion', u'1.5.0.0'),
+            StringStruct(u'FileVersion', u'1.5.1.0'),
             StringStruct(u'InternalName', u'StellarMeshBridge'),
             StringStruct(u'LegalCopyright', u'Copyright (c) 2026 小梦 (QQ: 2649933509)'),
             StringStruct(u'OriginalFilename', u'StellarMeshBridge.exe'),
             StringStruct(u'ProductName', u'3D 模型高保真转换工具 (StellarMeshBridge)'),
-            StringStruct(u'ProductVersion', u'1.5.0.0')
+            StringStruct(u'ProductVersion', u'1.5.1.0')
           ]
         )
       ]

@@ -48,7 +48,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
      - 每个模型默认收纳到同名子目录（含 `.fbx`、贴图目录、`materials.json`）；
      - 选择 Unity 预设可一键生成 `Editor/*_AutoAnimator.cs`，整目录拖入 Unity `Assets/` 后自动：
        - 重打包 glTF ORM/金属度/粗糙度贴图为 Unity 原生 **`_MetallicSmoothness.png`**（R=Metallic、A=1-Roughness）与 **`_AO.png`**，自动设置 Linear（非 sRGB）与 NormalMap 导入器；
-       - 自动还原 URP/HDRP/Standard 原生 PBR 材质球（含 Linear→sRGB 精确颜色、`KHR_texture_transform` UV 平铺/偏移、法线强度、透明特效混合、`Cull Off` 双面、HDR 自发光）；
+       - 自动还原 URP/HDRP/Standard 原生 PBR 材质球（含 Linear→sRGB 精确颜色、`KHR_texture_transform` UV 平铺/偏移、法线强度、`Cull Off` 双面、HDR 自发光，以及针对 URP 14+ 透明自发光材质自动关闭 `_BlendModePreserveSpecular` / `_ALPHAPREMULTIPLY_ON`、高光反射与阴影投射并开启 `alphaIsTransparency`）；
        - 自动创建并就地修复附带全部动画的 `.controller`（含 `Idle`/`Loop`/`Flame` 自动 `Loop Time` 且保留 `.meta` GUID）与预绑好的 `.prefab`。
    - **修复 GLB 转 FBX 多贴图与嵌套节点丢贴图**：支持 `EXT_texture_webp` WebP 贴图导入，递归解包 `vertexColors + map + tint` 多层乘法节点与独立 `alphaMap` 合成，彻底解决带顶点色金币/财宝丢贴图、`*.fbm` 撞车及发灰问题
    - 自动清理 Blender glTF 导入器生成的 `glTF_not_exported`（`Icosphere`）骨骼辅助网格，避免导入引擎后多出杂余 Mesh
@@ -109,7 +109,7 @@ StellarMeshBridge/
 ## 关于“无损转换”的客观边界说明
 
 - **几何与骨骼/节点动画**：顶点数、UV、平滑组、蒙皮权重、骨骼层级、多节点层级协同动画、BlendShape 与多段动画关键帧（`Simplify = 0`）均可高保真保留。
-- **特效边界**：`THREE.Points` 粒子、自定义 GLSL `ShaderMaterial` 与 JS `animate()` 驱动的灯光闪烁无法跨 glTF/FBX 保留；如需可导出特效（如风格化火焰），请按工具内置规范提示词使用**多层网格 + 标准 `AnimationClip` / `MorphTarget` + PBR 自发光/透明贴图**，或预留空节点挂点进引擎挂接原生粒子。
+- **特效边界**：`THREE.Points` 粒子、自定义 GLSL `ShaderMaterial` 与 JS `animate()` 驱动的灯光闪烁无法跨 glTF/FBX 保留；建议专注高质量 3D 模型与动画转换，复杂特效统一在模型外侧预留 `VFX_*Socket` 空节点挂点，导入 Unity（ParticleSystem / VFX Graph）或 UE（Niagara）后挂接引擎原生粒子。
 - **材质协议差异**：FBX 规范原生仅支持传统 Phong/Lambert 模型，无法直接承载 glTF 2.0 的高级 PBR 扩展（如 Clearcoat、Transmission、双面标记或合并 ORM 贴图通道）。开启「额外提取无损 PNG 贴图」+「导出 PBR 材质清单 (`materials.json`)」后，可在 Unity / UE 材质球中按清单精准还原。
 
 ---

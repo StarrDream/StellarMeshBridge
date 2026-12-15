@@ -1,4 +1,4 @@
-"""End-to-end verification test for StellarMeshBridge.exe (v1.5.0)."""
+"""End-to-end verification test for StellarMeshBridge.exe (v1.5.1)."""
 
 from __future__ import annotations
 
@@ -475,7 +475,7 @@ def main() -> int:
         print("\n=== 8. Testing stylized Three.js flame VFX (Morph Target + TRS + Emissive) ===")
         verify_stylized_flame_vfx(tmp_p)
 
-        print("\n=== 9. Testing CLI --version (1.5.0) and --print-prompt ===")
+        print("\n=== 9. Testing CLI --version (1.5.1) and --print-prompt ===")
         verify_cli_prompt_and_version()
 
         print("\n=== 10. Testing vertexColors + map coin texture & transparent emissive VFX ray ===")
@@ -981,7 +981,7 @@ def verify_stylized_flame_vfx(tmp_p: Path) -> None:
 def verify_cli_prompt_and_version() -> None:
     r_ver = subprocess.run([str(CONVERTER_EXE), "--version"], capture_output=True, text=True, errors="replace")
     print("CLI --version:", r_ver.stdout.strip())
-    assert r_ver.returncode == 0 and "1.5.0" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
+    assert r_ver.returncode == 0 and "1.5.1" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
 
     r_pr = subprocess.run([str(CONVERTER_EXE), "--print-prompt"], capture_output=True, text=True, errors="replace")
     assert (
@@ -990,6 +990,7 @@ def verify_cli_prompt_and_version() -> None:
         and "morphTargetInfluences" in r_pr.stdout
         and "Anti-Clipping" in r_pr.stdout
         and "Z-Fighting" in r_pr.stdout
+        and "VFX_FireSocket" in r_pr.stdout
     ), f"Unexpected --print-prompt output (code={r_pr.returncode}, len={len(r_pr.stdout)})"
     print(f"CLI --print-prompt verified ({len(r_pr.stdout)} chars)")
 
@@ -1164,13 +1165,26 @@ def verify_vertex_color_and_transparent_vfx(tmp_p: Path, inspect_script: Path) -
     assert abs(vfx_m["pbr"]["Emission Strength"] - 1.85) < 0.02, f"VFX emission strength lost: {vfx_m}"
 
     # Verify Unity Auto-Setup C# script includes native material restoration for BOTH materials
+    # plus URP 14 PreserveSpecular/Premultiply fix, VFX shadow-off, and alphaIsTransparency
     assert unity_cs.exists(), f"Unity Auto-Setup C# script missing: {unity_cs}"
     cs = unity_cs.read_text(encoding="utf-8")
     assert "Mat_Coin3D" in cs and "GoldCoinTex.png" in cs, "Unity C# missing Mat_Coin3D spec"
-    assert "Mat_VFXRay" in cs and "LightRayTex.png" in cs and "_SURFACE_TYPE_TRANSPARENT" in cs and "_EMISSION" in cs, (
-        "Unity C# missing transparent/emissive Mat_VFXRay restoration"
-    )
-    print("VertexColors coin texture + Transparent Emissive VFX Unity material restoration verified!")
+    for token in (
+        "Mat_VFXRay",
+        "LightRayTex.png",
+        "_SURFACE_TYPE_TRANSPARENT",
+        "_EMISSION",
+        "_BlendModePreserveSpecular",
+        'DisableKeyword("_ALPHAPREMULTIPLY_ON")',
+        "_SPECULARHIGHLIGHTS_OFF",
+        "_ENVIRONMENTREFLECTIONS_OFF",
+        "_RECEIVE_SHADOWS_OFF",
+        "ShadowCastingMode.Off",
+        "alphaIsTransparency = true",
+        'SetFloat("_Mode", 2f)',
+    ):
+        assert token in cs, f"Unity C# missing `{token}`"
+    print("VertexColors coin texture + Transparent Emissive VFX URP14/Built-in restoration verified!")
 
 
 CHECK_PNG_PIXEL_CODE = r"""

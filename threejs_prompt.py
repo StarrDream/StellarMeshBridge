@@ -40,7 +40,7 @@ THREEJS_MODEL_SPEC_PROMPT = """你是一名资深 Three.js 3D 资产与技术美
 2. **程序化贴图要求**：
    - 使用 `THREE.CanvasTexture` 生成程序化贴图（建议 `512x512` 或 `1024x1024`），颜色贴图（`map`、`emissiveMap`）设置 `tex.colorSpace = THREE.SRGBColorSpace`；数据贴图（`normalMap`、`roughnessMap`、`metalnessMap`、`alphaMap`）保持线性空间。
    - **表面凹凸请使用切线空间 `normalMap`（法线贴图），不要仅依赖 `bumpMap`**（glTF 2.0 规范不包含 `bumpMap`，`GLTFExporter` 会静默忽略 `bumpMap`）。
-   - **慎用 `vertexColors: true` 叠加 `map`**：Unity/UE 默认标准 PBR Shader 往往不乘算顶点色，若需缝隙阴影（AO），优先直接绘制进 `CanvasTexture` 或 `aoMap`，避免跨引擎色彩偏差。
+   - **严禁依赖 `vertexColors: true` 实现主体上色或缝隙阴影（AO）**：Unity（URP/Lit、Standard）与 UE 默认 PBR Shader 均**忽略网格顶点色**，会导致导入引擎后层次发平、色彩偏差。请直接将暗角与缝隙阴影绘制进 `CanvasTexture` 的 `map` 或独立 `aoMap` 中。
 3. **透明与双面设置**：
    - 半透明材质明确设置 `transparent: true` 与 `opacity`（或带 Alpha 通道的 `map` / `alphaMap`）；硬边镂空使用 `alphaTest: 0.5`。
    - 薄片几何体（布料、叶片、火焰片）按需设置 `side: THREE.DoubleSide`。
@@ -60,14 +60,14 @@ THREEJS_MODEL_SPEC_PROMPT = """你是一名资深 Three.js 3D 资产与技术美
 4. **导出前必须重置为干净的静止姿态（Rest Pose）**：
    - 点击导出 `.glb` 时，先暂停预览并调用 `mixer.stopAllAction()`，将所有动画节点的 `position` / `rotation` / `scale` 及 `morphTargetInfluences` 精准复位到初始静止态，调用 `exportRoot.updateMatrixWorld(true)` 后再执行 `GLTFExporter.parse(...)`；导出完成后再恢复预览播放。
 
-### 五、特效制作规范（火焰 / 能量 / 魔法光效）
-- **严禁**：用 `THREE.Points` 粒子系统 + JS 逐帧改顶点，或用自定义 GLSL `ShaderMaterial` 制作可导出特效（导出 GLB/FBX 后会丢失或变白模）。
-- **方案 A — 开箱即用的风格化网格特效（可直接导出并在 Unity / UE / Godot 播放）**：
-  - 使用多层低模网格（如内焰/中焰/外焰锥体或交叉火焰片 + 若干独立小火星几何体），挂在独立命名节点下（如 `VFX_FlameInner`、`VFX_FlameOuter`、`VFX_Spark_0`），保证层与层之间有合理间距、不重面闪烁、不穿出容器外壳。
-  - 材质使用标准 `MeshStandardMaterial`，配合高亮 `emissive`、`emissiveIntensity`、`transparent: true`、`side: THREE.DoubleSide` 及柔和渐变的程序化 Alpha/自发光 `CanvasTexture`。
-  - 使用标准 `AnimationClip` 驱动各层火焰的 `scale`（脉动拉长）、`rotation`（摇曳扭转）、`position`（火星循环上升）或 `morphTargetInfluences`（火舌形态键摆动），形成无缝循环动画（命名含 `Loop` 或 `Flame`）。
-- **方案 B — 引擎原生粒子挂点（适合写实大作项目）**：
-  - 在特效发射位置放置命名空节点作为挂点（如 `VFX_FireSocket`、`VFX_GlowSocket`），确保挂点位于表面外侧、不埋入实体网格内部，导进 Unity（VFX Graph / ParticleSystem）或 UE（Niagara）后直接挂接原生粒子。
+### 五、特效处理规范（专注模型本体，特效交由目标引擎）
+- **核心原则 — 专注高质量 3D 模型与动画，不要在 Three.js 里强行制作复杂粒子/体积光/烟雾/火焰特效**：
+  - 标准 glTF/FBX 无法承载自定义 GLSL `ShaderMaterial`、`THREE.Points` 粒子系统、软粒子或动态光照体积雾，强行用面片在 Three.js 里堆复杂特效在导入 Unity/UE 后容易失真。
+- **推荐做法 — 预留引擎原生特效挂点（Socket）**：
+  - 在需要触发特效的位置放置命名空节点作为挂点（例如 `VFX_FireSocket`、`VFX_GlowSocket`、`VFX_AuraSocket`），确保挂点位于实体外侧、不埋入模型内部。
+  - 导出进入 Unity（ParticleSystem / VFX Graph）、Unreal（Niagara）或 Godot 后，直接在这些挂点上挂载引擎原生粒子特效即可获得最佳表现。
+- **允许的轻量模型自发光**：
+  - 模型本体上的宝石、铭文、符文核心、指示灯等静态或随部件运动的自发光细节，可直接使用 `MeshStandardMaterial` 的 `emissive` / `emissiveIntensity` 表达；若确需半透明光片，务必确保透明区域 RGB 衰减自然并保持 `transparent: true`、`depthWrite: false`。
 
 ### 六、内置自检与预览导出界面要求
 1. **导出前自动一致性自检**：
