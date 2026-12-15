@@ -150,6 +150,7 @@ def convert_single_file(
             "preserve_shape_keys": options.preserve_shape_keys,
             "triangulate": options.triangulate,
             "global_scale": options.global_scale,
+            "generate_unity_animator": options.generate_unity_animator,
             "report_path": str(report_path),
         }
         job_cfg_path.write_text(

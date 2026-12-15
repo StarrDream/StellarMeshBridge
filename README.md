@@ -44,7 +44,13 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
    - `bake_anim_simplify_factor = 0.0`：默认零抽帧无损烘焙，逐帧保留动画曲线
    - **原生 Y-Up 无 `-90°` 导出（非骨骼模型）**：对 Three.js 等无骨骼层级/静态模型执行精确相似变换输出纯原生 Y-Up FBX，进 Unity 场景与动画预览均默认 `(0, 0, 0)` 正朝向，彻底告别手动改 `X = -90`
    - **统一多节点 / 骨骼 / 形态键动画打包（修复 Three.js 无骨骼多节点动画拆碎与坐标偏移）**：自动按 30fps 对齐 glTF 动画时间轴、恢复精确 glTF Rest Pose，并将多节点层级动画（如宝箱盖/锁扣/拉环/宝石协同动画）、骨骼动画与形态键（BlendShape）动画统一导出为干净的独立 FBX 动画片段（不再被 Blender 拆碎成 `节点|动画` 残缺片段）
-   - **按模型名独立子文件夹收纳 + Unity 默认 Animator 自动生成**：每个模型默认收纳到同名子目录（含 `.fbx`、贴图目录、`materials.json`）；选择 Unity 预设时可一键勾选生成 `Editor/*_AutoAnimator.cs`，整目录拖入 Unity `Assets/` 后自动创建附带全部动画状态/Trigger 切换的 `.controller` 与绑定好的 `.prefab`
+   - **按模型名独立子文件夹收纳 + Unity 全自动 PBR 材质/通道/Animator 构建**：
+     - 每个模型默认收纳到同名子目录（含 `.fbx`、贴图目录、`materials.json`）；
+     - 选择 Unity 预设可一键生成 `Editor/*_AutoAnimator.cs`，整目录拖入 Unity `Assets/` 后自动：
+       - 重打包 glTF ORM/金属度/粗糙度贴图为 Unity 原生 **`_MetallicSmoothness.png`**（R=Metallic、A=1-Roughness）与 **`_AO.png`**，自动设置 Linear（非 sRGB）与 NormalMap 导入器；
+       - 自动还原 URP/HDRP/Standard 原生 PBR 材质球（含 Linear→sRGB 精确颜色、`KHR_texture_transform` UV 平铺/偏移、法线强度、透明特效混合、`Cull Off` 双面、HDR 自发光）；
+       - 自动创建并就地修复附带全部动画的 `.controller`（含 `Idle`/`Loop`/`Flame` 自动 `Loop Time` 且保留 `.meta` GUID）与预绑好的 `.prefab`。
+   - **修复 GLB 转 FBX 多贴图与嵌套节点丢贴图**：支持 `EXT_texture_webp` WebP 贴图导入，递归解包 `vertexColors + map + tint` 多层乘法节点与独立 `alphaMap` 合成，彻底解决带顶点色金币/财宝丢贴图、`*.fbm` 撞车及发灰问题
    - 自动清理 Blender glTF 导入器生成的 `glTF_not_exported`（`Icosphere`）骨骼辅助网格，避免导入引擎后多出杂余 Mesh
    - 自动识别含 **BlendShape / Morph Target (`Shape Keys`)** 的网格，导出时自动关闭 `use_mesh_modifiers` 防止形态键被静默剥离
    - `mesh_smooth_type = 'FACE'` + `use_tspace = True`：保留平滑组与切线空间

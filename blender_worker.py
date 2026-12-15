@@ -168,6 +168,7 @@ def import_model(input_path: Path) -> None:
                 "merge_vertices": False,
                 "import_shading": "NORMALS",
                 "bone_heuristic": "BLENDER",
+                "import_webp_texture": True,
             },
         )
         op(**kwargs)
@@ -517,9 +518,312 @@ def _trace_image_nodes(socket, visited=None) -> list[str]:
     return found
 
 
-def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[dict], list[str]]:
+def _trace_scalar_channel(socket, visited=None) -> tuple[object | None, int, float, bool]:
+    """
+    Recursively trace a scalar Principled BSDF input (Metallic / Roughness / Alpha / Occlusion)
+    through MATH(MULTIPLY), SEPARATE_COLOR / SEPARATE_RGB, INVERT, and glTF AO MIX nodes.
+    Returns `(image_datablock_or_none, channel_idx, scalar_factor, is_inverted)`.
+    """
+    if visited is None:
+        visited = set()
+    if not socket or not socket.is_linked:
+        val = float(getattr(socket, "default_value", 1.0)) if socket else 1.0
+        return None, 0, val, False
+
+    link = socket.links[0]
+    node = link.from_node
+    from_sock_name = link.from_socket.name
+    if node in visited:
+        return None, 0, 1.0, False
+    visited.add(node)
+
+    if node.type == "TEX_IMAGE" and getattr(node, "image", None):
+        ch = 3 if from_sock_name.lower() == "alpha" else 0
+        return node.image, ch, 1.0, False
+
+    if node.type in ("SEPARATE_COLOR", "SEPARATE_RGB", "SEPXYZ"):
+        ch_map = {"red": 0, "r": 0, "x": 0, "green": 1, "g": 1, "y": 1, "blue": 2, "b": 2, "z": 2}
+        ch = ch_map.get(from_sock_name.lower(), 0)
+        in_sock = node.inputs[0] if node.inputs else None
+        img, _, fac, inv = _trace_scalar_channel(in_sock, visited)
+        return img, ch, fac, inv
+
+    if node.type == "INVERT":
+        col_sock = node.inputs.get("Color") or (node.inputs[1] if len(node.inputs) > 1 else None)
+        img, ch, fac, inv = _trace_scalar_channel(col_sock, visited)
+        return img, ch, fac, (not inv)
+
+    if node.type == "MATH" and getattr(node, "operation", "") == "MULTIPLY":
+        found_img = None
+        found_ch = 0
+        found_inv = False
+        acc = 1.0
+        for inp in node.inputs[:2]:
+            if inp.is_linked:
+                s_img, s_ch, s_fac, s_inv = _trace_scalar_channel(inp, visited)
+                if s_img is not None and found_img is None:
+                    found_img, found_ch, found_inv = s_img, s_ch, s_inv
+                acc *= s_fac
+            else:
+                acc *= float(inp.default_value)
+        return found_img, found_ch, acc, found_inv
+
+    if node.type == "MIX":
+        # glTF Occlusion strength uses Mix(Factor=strength, A=1.0, B=AO_Red)
+        fac_sock = node.inputs.get("Factor") or (node.inputs[0] if node.inputs else None)
+        strength = float(fac_sock.default_value) if (fac_sock and not fac_sock.is_linked and not hasattr(fac_sock.default_value, "__len__")) else 1.0
+        for inp in node.inputs:
+            if inp == fac_sock or not inp.is_linked:
+                continue
+            s_img, s_ch, _, s_inv = _trace_scalar_channel(inp, visited)
+            if s_img is not None:
+                return s_img, s_ch, strength, s_inv
+
+    for inp in getattr(node, "inputs", []):
+        if inp.is_linked:
+            s_img, s_ch, s_fac, s_inv = _trace_scalar_channel(inp, visited)
+            if s_img is not None:
+                return s_img, s_ch, s_fac, s_inv
+    return None, 0, 1.0, False
+
+
+def _trace_first_tex_node(socket, visited=None):
+    if visited is None:
+        visited = set()
+    if not socket or not socket.is_linked:
+        return None
+    for link in socket.links:
+        node = link.from_node
+        if node in visited:
+            continue
+        visited.add(node)
+        if node.type == "TEX_IMAGE" and getattr(node, "image", None):
+            return node
+        for inp in getattr(node, "inputs", []):
+            found = _trace_first_tex_node(inp, visited)
+            if found is not None:
+                return found
+    return None
+
+
+def _trace_uv_transform(socket) -> tuple[list[float], list[float]]:
+    """Trace a BSDF socket -> TEX_IMAGE -> MAPPING node and return (uv_scale, uv_offset)."""
+    tex_node = _trace_first_tex_node(socket)
+    if tex_node is None:
+        return [1.0, 1.0], [0.0, 0.0]
+    vec_sock = tex_node.inputs.get("Vector")
+    visited = set()
+    while vec_sock and vec_sock.is_linked:
+        node = vec_sock.links[0].from_node
+        if node in visited:
+            break
+        visited.add(node)
+        if node.type == "MAPPING":
+            sc = node.inputs.get("Scale")
+            loc = node.inputs.get("Location")
+            sx, sy = (float(sc.default_value[0]), float(sc.default_value[1])) if sc else (1.0, 1.0)
+            ox, oy = (float(loc.default_value[0]), float(loc.default_value[1])) if loc else (0.0, 0.0)
+            return [round(sx, 4), round(sy, 4)], [round(ox, 4), round(oy, 4)]
+        vec_sock = node.inputs[0] if node.inputs else None
+    return [1.0, 1.0], [0.0, 0.0]
+
+
+def _trace_normal_scale(bsdf) -> float:
+    normal_sock = bsdf.inputs.get("Normal")
+    if not normal_sock or not normal_sock.is_linked:
+        return 1.0
+    src = normal_sock.links[0].from_node
+    if src.type == "NORMAL_MAP":
+        st = src.inputs.get("Strength")
+        if st and not st.is_linked:
+            return round(float(st.default_value), 4)
+    return 1.0
+
+
+def _find_gltf_occlusion_socket(mat):
+    if not (mat.use_nodes and mat.node_tree):
+        return None
+    for node in mat.node_tree.nodes:
+        if node.type == "GROUP":
+            occ = node.inputs.get("Occlusion")
+            if occ and occ.is_linked:
+                return occ
+    return None
+
+
+def _load_image_rgba_np(img):
+    import numpy as np
+
+    w, h = int(img.size[0]), int(img.size[1])
+    if w <= 0 or h <= 0:
+        return None
+    buf = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(buf)
+    return buf.reshape((h, w, 4))
+
+
+def _resize_rgba_np(arr, target_h: int, target_w: int):
+    import numpy as np
+
+    h, w = arr.shape[0], arr.shape[1]
+    if h == target_h and w == target_w:
+        return arr
+    ys = np.clip((np.arange(target_h) * (h / float(target_h))).astype(np.int32), 0, h - 1)
+    xs = np.clip((np.arange(target_w) * (w / float(target_w))).astype(np.int32), 0, w - 1)
+    return arr[np.ix_(ys, xs)]
+
+
+def _save_rgba_np_as_png(arr_hw4, out_file: Path, colorspace: str = "Non-Color") -> bool:
+    import numpy as np
+
+    h, w = int(arr_hw4.shape[0]), int(arr_hw4.shape[1])
+    if w <= 0 or h <= 0:
+        return False
+    flat = np.ascontiguousarray(np.clip(arr_hw4, 0.0, 1.0), dtype=np.float32).ravel()
+    tmp_img = bpy.data.images.new(name="__smb_repack__", width=w, height=h, alpha=True, float_buffer=False)
+    try:
+        try:
+            tmp_img.colorspace_settings.name = colorspace
+        except Exception:
+            pass
+        tmp_img.pixels.foreach_set(flat)
+        tmp_img.filepath_raw = str(out_file)
+        tmp_img.file_format = "PNG"
+        tmp_img.save()
+    finally:
+        bpy.data.images.remove(tmp_img)
+    return out_file.is_file() and out_file.stat().st_size > 0
+
+
+def synthesize_engine_pbr_maps(
+    tex_dir: Path,
+    manifest: list[dict],
+    channel_records: dict[str, dict],
+) -> int:
+    """
+    Repack glTF ORM / Metallic / Roughness / AO / separate Alpha maps into
+    engine-native lossless PNGs inside `tex_dir`:
+      - Unity `_MetallicSmoothness.png`: R=G=B=Metallic, A=1-Roughness (Smoothness)
+      - Unity `_AO.png`: R=G=B=Occlusion, A=1
+      - `_BaseColorAlpha.png`: when Alpha comes from a separate image than Base Color
+    Returns count of synthesized maps.
+    """
+    import numpy as np
+
+    tex_dir.mkdir(parents=True, exist_ok=True)
+    used_names = {p.name.lower() for p in tex_dir.glob("*.png")}
+    img_cache: dict[str, object] = {}
+    created_count = 0
+
+    def _get_np(img):
+        if img is None:
+            return None
+        key = img.name
+        if key not in img_cache:
+            img_cache[key] = _load_image_rgba_np(img)
+        return img_cache[key]
+
+    def _unique_png(stem: str) -> Path:
+        base = sanitize_filename(stem)
+        cand = f"{base}.png"
+        idx = 1
+        while cand.lower() in used_names:
+            cand = f"{base}_{idx}.png"
+            idx += 1
+        used_names.add(cand.lower())
+        return tex_dir / cand
+
+    for entry in manifest:
+        rec = channel_records.get(entry["name"])
+        if not rec:
+            continue
+
+        # 1. Unity MetallicSmoothness (R=Metallic, A=1-Roughness)
+        m_img, m_ch, m_fac, m_inv = rec["metallic"]
+        r_img, r_ch, r_fac, r_inv = rec["roughness"]
+        if m_img is not None or r_img is not None:
+            m_arr = _get_np(m_img)
+            r_arr = _get_np(r_img)
+            ref = r_arr if r_arr is not None else m_arr
+            if ref is not None:
+                th, tw = ref.shape[0], ref.shape[1]
+                if m_arr is not None and (m_arr.shape[0] > th or m_arr.shape[1] > tw):
+                    th, tw = max(th, m_arr.shape[0]), max(tw, m_arr.shape[1])
+
+                if m_arr is not None:
+                    m_res = _resize_rgba_np(m_arr, th, tw)[:, :, m_ch]
+                    if m_inv:
+                        m_res = 1.0 - m_res
+                    metallic_plane = np.clip(m_res * m_fac, 0.0, 1.0)
+                else:
+                    metallic_plane = np.full((th, tw), float(np.clip(m_fac, 0.0, 1.0)), dtype=np.float32)
+
+                if r_arr is not None:
+                    r_res = _resize_rgba_np(r_arr, th, tw)[:, :, r_ch]
+                    if r_inv:
+                        r_res = 1.0 - r_res
+                    rough_plane = np.clip(r_res * r_fac, 0.0, 1.0)
+                else:
+                    rough_plane = np.full((th, tw), float(np.clip(r_fac, 0.0, 1.0)), dtype=np.float32)
+
+                smooth_plane = 1.0 - rough_plane
+                out_arr = np.empty((th, tw, 4), dtype=np.float32)
+                out_arr[:, :, 0] = metallic_plane
+                out_arr[:, :, 1] = metallic_plane
+                out_arr[:, :, 2] = metallic_plane
+                out_arr[:, :, 3] = smooth_plane
+
+                out_file = _unique_png(f"{entry['name']}_MetallicSmoothness")
+                if _save_rgba_np_as_png(out_arr, out_file, colorspace="Non-Color"):
+                    entry["textures"]["Unity_MetallicSmoothness"] = [out_file.name]
+                    created_count += 1
+
+        # 2. Unity Occlusion (AO)
+        ao_img, ao_ch, ao_str, ao_inv = rec["occlusion"]
+        if ao_img is not None:
+            ao_arr = _get_np(ao_img)
+            if ao_arr is not None:
+                ch_plane = ao_arr[:, :, ao_ch]
+                if ao_inv:
+                    ch_plane = 1.0 - ch_plane
+                ch_plane = np.clip(ch_plane, 0.0, 1.0)
+                out_arr = np.empty_like(ao_arr)
+                out_arr[:, :, 0] = ch_plane
+                out_arr[:, :, 1] = ch_plane
+                out_arr[:, :, 2] = ch_plane
+                out_arr[:, :, 3] = 1.0
+                out_file = _unique_png(f"{entry['name']}_AO")
+                if _save_rgba_np_as_png(out_arr, out_file, colorspace="Non-Color"):
+                    entry["textures"]["Occlusion"] = [out_file.name]
+                    entry["pbr"]["Occlusion Strength"] = round(float(ao_str), 4)
+                    created_count += 1
+
+        # 3. Separate Alpha Map compositing into BaseColor RGBA
+        base_img = rec["base_img"]
+        a_img, a_ch, _, a_inv = rec["alpha"]
+        if a_img is not None and base_img is not None and a_img != base_img and (entry["is_transparent"] or entry["is_alpha_clip"]):
+            b_arr = _get_np(base_img)
+            a_arr = _get_np(a_img)
+            if b_arr is not None and a_arr is not None:
+                th, tw = max(b_arr.shape[0], a_arr.shape[0]), max(b_arr.shape[1], a_arr.shape[1])
+                b_res = _resize_rgba_np(b_arr, th, tw)
+                a_res = _resize_rgba_np(a_arr, th, tw)[:, :, a_ch]
+                if a_inv:
+                    a_res = 1.0 - a_res
+                out_arr = b_res.copy()
+                out_arr[:, :, 3] = np.clip(a_res, 0.0, 1.0)
+                out_file = _unique_png(f"{entry['name']}_BaseColorAlpha")
+                if _save_rgba_np_as_png(out_arr, out_file, colorspace="sRGB"):
+                    entry["textures"]["Base Color"] = [out_file.name]
+                    created_count += 1
+
+    return created_count
+
+
+def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[dict], list[str], dict[str, dict]]:
     manifest: list[dict] = []
     warnings: list[str] = []
+    channel_records: dict[str, dict] = {}
     pbr_ext_warned = False
 
     for mat in bpy.data.materials:
@@ -535,6 +839,9 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
             "alpha_threshold": float(getattr(mat, "alpha_threshold", 0.5)),
             "is_transparent": False,
             "is_alpha_clip": blend_method == "CLIP",
+            "normal_scale": 1.0,
+            "uv_scale": [1.0, 1.0],
+            "uv_offset": [0.0, 0.0],
             "pbr": {},
             "textures": {},
         }
@@ -552,10 +859,9 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
                         tex_s, fac = _unwrap_rgba_multiply(sock)
                         if tex_s is not None:
                             return [round(float(x), 4) for x in fac]
-                    if sock_name == "Alpha" and sock.is_linked:
-                        tex_s, fac = _unwrap_scalar_multiply(sock)
-                        if tex_s is not None:
-                            return round(float(fac), 4)
+                    if sock_name in ("Metallic", "Roughness", "Alpha") and sock.is_linked:
+                        _, _, fac, _ = _trace_scalar_channel(sock)
+                        return round(float(fac), 4)
                     v = getattr(sock, "default_value", None)
                     if v is None:
                         return None
@@ -587,6 +893,17 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
                 normal_imgs = _trace_image_nodes(normal_sock) if normal_sock else []
                 if normal_imgs:
                     entry["textures"]["Normal"] = [saved_tex_map.get(n, n) for n in normal_imgs]
+                entry["normal_scale"] = _trace_normal_scale(bsdf)
+
+                # Extract UV tiling/offset from Base Color (or Normal/Roughness/Emission fallback)
+                for uv_key in ("Base Color", "Normal", "Roughness", "Emission Color"):
+                    uv_sock = bsdf.inputs.get(uv_key)
+                    if uv_sock and uv_sock.is_linked:
+                        sc, off = _trace_uv_transform(uv_sock)
+                        if sc != [1.0, 1.0] or off != [0.0, 0.0]:
+                            entry["uv_scale"] = sc
+                            entry["uv_offset"] = off
+                            break
 
                 alpha_sock = bsdf.inputs.get("Alpha")
                 alpha_val = float(entry["pbr"].get("Alpha", 1.0))
@@ -599,6 +916,17 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
                         or alpha_linked
                     )
 
+                # Capture exact channel bindings for Unity PBR repacking
+                base_tex_node = _trace_first_tex_node(bsdf.inputs.get("Base Color"))
+                occ_sock = _find_gltf_occlusion_socket(mat)
+                channel_records[mat.name] = {
+                    "base_img": base_tex_node.image if base_tex_node else None,
+                    "metallic": _trace_scalar_channel(bsdf.inputs.get("Metallic")),
+                    "roughness": _trace_scalar_channel(bsdf.inputs.get("Roughness")),
+                    "alpha": _trace_scalar_channel(alpha_sock),
+                    "occlusion": _trace_scalar_channel(occ_sock) if occ_sock else (None, 0, 1.0, False),
+                }
+
                 # Warn on advanced glTF PBR extensions that FBX cannot preserve natively
                 coat = entry["pbr"].get("Coat Weight", 0.0) or 0.0
                 trans = entry["pbr"].get("Transmission Weight", 0.0) or 0.0
@@ -610,7 +938,7 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
 
         manifest.append(entry)
 
-    return manifest, warnings
+    return manifest, warnings, channel_records
 
 
 def _apply_rest_transform_to_object(ob, loc: Vector, quat: Quaternion, scale: Vector) -> None:
@@ -1229,13 +1557,21 @@ def main() -> int:
         stats = inspect_scene()
 
         extract_tex = bool(cfg.get("extract_textures", False))
+        unity_setup = bool(
+            cfg.get("generate_unity_animator", False)
+            and cfg.get("preset", "unity").lower() == "unity"
+            and cfg.get("output_format", "fbx").lower() == "fbx"
+        )
+        need_persistent_tex = extract_tex or unity_setup
         saved_tex_map: dict[str, str] = {}
+        tex_dir: Path | None = None
         tex_dir_str = None
         tmp_tex_ctx = None
+        repacked_count = 0
 
         try:
             if stats["image_count"] > 0:
-                if extract_tex:
+                if need_persistent_tex:
                     tex_dir = output_path.parent / f"{output_path.stem}_textures"
                     saved_tex_map = prepare_images_for_export(tex_dir)
                     tex_dir_str = str(tex_dir)
@@ -1245,7 +1581,26 @@ def main() -> int:
                     tmp_tex_ctx = tempfile.TemporaryDirectory(prefix="smb_tex_")
                     saved_tex_map = prepare_images_for_export(Path(tmp_tex_ctx.name))
 
-            manifest, mat_warnings = inspect_materials_and_warnings(saved_tex_map)
+            manifest, mat_warnings, channel_records = inspect_materials_and_warnings(saved_tex_map)
+
+            if need_persistent_tex and stats["image_count"] > 0 and tex_dir is not None:
+                try:
+                    repacked_count = synthesize_engine_pbr_maps(tex_dir, manifest, channel_records)
+                except Exception as rep_exc:
+                    mat_warnings.append(f"合成 Unity PBR 通道贴图时出现警告（已跳过）: {rep_exc}")
+
+            # Check for negative-scale objects (mirroring risk in engines)
+            neg_scale_objs = [
+                o.name
+                for o in bpy.data.objects
+                if o.type == "MESH" and (o.scale.x < 0 or o.scale.y < 0 or o.scale.z < 0)
+            ]
+            if neg_scale_objs:
+                sample = ", ".join(neg_scale_objs[:5])
+                mat_warnings.append(
+                    f"检测到 {len(neg_scale_objs)} 个带负缩放的网格 ({sample})，导入引擎后可能出现法线翻转/背面剔除异常。"
+                )
+
             manifest_path_str = None
             if cfg.get("export_material_manifest", False):
                 manifest_path = output_path.parent / f"{output_path.stem}_materials.json"
@@ -1268,7 +1623,8 @@ def main() -> int:
             "output": str(output_path),
             "output_size_bytes": output_path.stat().st_size,
             "textures_dir": tex_dir_str,
-            "extracted_texture_count": len(saved_tex_map),
+            "extracted_texture_count": len(saved_tex_map) + repacked_count,
+            "repacked_pbr_map_count": repacked_count,
             "material_manifest": manifest_path_str,
             "materials": manifest,
             "stats": stats,

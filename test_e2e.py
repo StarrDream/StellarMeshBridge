@@ -1,4 +1,4 @@
-"""End-to-end verification test for StellarMeshBridge.exe (v1.4.0)."""
+"""End-to-end verification test for StellarMeshBridge.exe (v1.5.0)."""
 
 from __future__ import annotations
 
@@ -475,11 +475,14 @@ def main() -> int:
         print("\n=== 8. Testing stylized Three.js flame VFX (Morph Target + TRS + Emissive) ===")
         verify_stylized_flame_vfx(tmp_p)
 
-        print("\n=== 9. Testing CLI --version (1.4.0) and --print-prompt ===")
+        print("\n=== 9. Testing CLI --version (1.5.0) and --print-prompt ===")
         verify_cli_prompt_and_version()
 
         print("\n=== 10. Testing vertexColors + map coin texture & transparent emissive VFX ray ===")
         verify_vertex_color_and_transparent_vfx(tmp_p, inspect_script)
+
+        print("\n=== 11. Testing full PBR ORM repacking (MetallicSmoothness + AO + UV Tiling + NormalScale) ===")
+        verify_full_pbr_orm_repacking(tmp_p)
 
         print("\nALL E2E ASSERTIONS PASSED!")
         return 0
@@ -978,7 +981,7 @@ def verify_stylized_flame_vfx(tmp_p: Path) -> None:
 def verify_cli_prompt_and_version() -> None:
     r_ver = subprocess.run([str(CONVERTER_EXE), "--version"], capture_output=True, text=True, errors="replace")
     print("CLI --version:", r_ver.stdout.strip())
-    assert r_ver.returncode == 0 and "1.4.0" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
+    assert r_ver.returncode == 0 and "1.5.0" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
 
     r_pr = subprocess.run([str(CONVERTER_EXE), "--print-prompt"], capture_output=True, text=True, errors="replace")
     assert (
@@ -1168,6 +1171,185 @@ def verify_vertex_color_and_transparent_vfx(tmp_p: Path, inspect_script: Path) -
         "Unity C# missing transparent/emissive Mat_VFXRay restoration"
     )
     print("VertexColors coin texture + Transparent Emissive VFX Unity material restoration verified!")
+
+
+CHECK_PNG_PIXEL_CODE = r"""
+import json, sys
+from pathlib import Path
+import bpy
+
+paths = sys.argv[sys.argv.index("--") + 1 : -1]
+out_json = Path(sys.argv[-1])
+res = {}
+for p in paths:
+    img = bpy.data.images.load(p)
+    px = list(img.pixels[:4])
+    res[Path(p).name] = [round(float(x), 4) for x in px]
+out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
+"""
+
+
+def verify_full_pbr_orm_repacking(tmp_p: Path) -> None:
+    """
+    Verify glTF ORM (R=AO, G=Roughness, B=Metallic) + KHR_texture_transform (UV tiling/offset)
+    + normalScale are accurately repacked into Unity `_MetallicSmoothness.png` (R=Metallic, A=1-Roughness)
+    and `_AO.png`, even when --extract-textures is NOT explicitly passed alongside --unity-animator.
+    """
+    glb_path = tmp_p / "full_pbr_orm.glb"
+    out_root = tmp_p / "out_full_pbr"
+    model_dir = out_root / "full_pbr_orm"
+    fbx_path = model_dir / "full_pbr_orm.fbx"
+    tex_dir = model_dir / "full_pbr_orm_textures"
+    mat_json = model_dir / "full_pbr_orm_materials.json"
+    unity_cs = model_dir / "Editor" / "full_pbr_orm_AutoAnimator.cs"
+    px_script = tmp_p / "check_px.py"
+    px_report = tmp_p / "px_report.json"
+
+    pos = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    nrm = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    uv = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    p_alb = _make_tiny_png((200, 150, 100, 255))
+    # ORM: R=AO(180/255=0.706), G=Roughness(128/255=0.502), B=Metallic(230/255=0.902)
+    p_orm = _make_tiny_png((180, 128, 230, 255))
+    p_nrm = _make_tiny_png((128, 128, 255, 255))
+
+    buf = bytearray()
+    bvs = []
+    accs = []
+
+    def add_bv(data: bytes, tgt=None) -> int:
+        while len(buf) % 4:
+            buf.append(0)
+        off = len(buf)
+        buf.extend(data)
+        bv = {"buffer": 0, "byteOffset": off, "byteLength": len(data)}
+        if tgt is not None:
+            bv["target"] = tgt
+        bvs.append(bv)
+        return len(bvs) - 1
+
+    def add_acc(vals: list[float], at: str, tgt=None, mm=False) -> int:
+        bvi = add_bv(struct.pack("<" + "f" * len(vals), *vals), tgt)
+        cp = {"VEC2": 2, "VEC3": 3}[at]
+        a = {"bufferView": bvi, "componentType": 5126, "count": len(vals) // cp, "type": at}
+        if mm:
+            a["min"] = [min(vals[i::cp]) for i in range(cp)]
+            a["max"] = [max(vals[i::cp]) for i in range(cp)]
+        accs.append(a)
+        return len(accs) - 1
+
+    pa = add_acc(pos, "VEC3", 34962, True)
+    na = add_acc(nrm, "VEC3", 34962)
+    ua = add_acc(uv, "VEC2", 34962)
+    b0, b1, b2 = add_bv(p_alb), add_bv(p_orm), add_bv(p_nrm)
+    xform = {"KHR_texture_transform": {"scale": [2.5, 1.8], "offset": [0.1, 0.2]}}
+
+    gltf = {
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_texture_transform"],
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "FullPBRMesh", "mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": pa, "NORMAL": na, "TEXCOORD_0": ua}, "material": 0}]}],
+        "images": [
+            {"name": "AlbTex", "bufferView": b0, "mimeType": "image/png"},
+            {"name": "OrmTex", "bufferView": b1, "mimeType": "image/png"},
+            {"name": "NrmTex", "bufferView": b2, "mimeType": "image/png"},
+        ],
+        "textures": [{"source": 0}, {"source": 1}, {"source": 2}],
+        "materials": [
+            {
+                "name": "Mat_FullPBR",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": 0, "extensions": xform},
+                    "metallicRoughnessTexture": {"index": 1, "extensions": xform},
+                    "metallicFactor": 0.90,
+                    "roughnessFactor": 0.84,
+                },
+                "occlusionTexture": {"index": 1, "strength": 0.75, "extensions": xform},
+                "normalTexture": {"index": 2, "scale": 0.35, "extensions": xform},
+            }
+        ],
+        "buffers": [{"byteLength": len(buf)}],
+        "bufferViews": bvs,
+        "accessors": accs,
+    }
+    jb = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    while len(jb) % 4:
+        jb += b" "
+    while len(buf) % 4:
+        buf.append(0)
+    glb_path.write_bytes(
+        struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(jb) + 8 + len(buf))
+        + struct.pack("<II", len(jb), 0x4E4F534A)
+        + jb
+        + struct.pack("<II", len(buf), 0x004E4942)
+        + buf
+    )
+
+    # Deliberately omit --extract-textures to verify --unity-animator auto-materializes PBR maps
+    r_conv = subprocess.run(
+        [
+            str(CONVERTER_EXE),
+            "--cli",
+            "--blender",
+            str(BLENDER_EXE),
+            "-i",
+            str(glb_path),
+            "-o",
+            str(out_root),
+            "--preset",
+            "unity",
+            "--material-manifest",
+            "--unity-animator",
+        ],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    print(r_conv.stdout)
+    assert r_conv.returncode == 0 and fbx_path.exists(), f"Full PBR conversion failed: {r_conv.stderr}"
+
+    mats = {m["name"]: m for m in json.loads(mat_json.read_text(encoding="utf-8"))}
+    m = mats["Mat_FullPBR"]
+    print("FullPBR Manifest:", json.dumps(m, ensure_ascii=False))
+    assert m["uv_scale"] == [2.5, 1.8], f"Expected uv_scale [2.5, 1.8], got {m['uv_scale']}"
+    assert abs(m["uv_offset"][0] - 0.1) < 1e-3 and abs(m["uv_offset"][1] - (-1.0)) < 1e-3, f"Unexpected uv_offset: {m['uv_offset']}"
+    assert abs(m["normal_scale"] - 0.35) < 1e-3, f"Expected normal_scale 0.35, got {m['normal_scale']}"
+    assert abs(m["pbr"]["Occlusion Strength"] - 0.75) < 1e-3, f"Expected Occlusion Strength 0.75, got {m['pbr']}"
+
+    ms_name = m["textures"]["Unity_MetallicSmoothness"][0]
+    ao_name = m["textures"]["Occlusion"][0]
+    ms_path = tex_dir / ms_name
+    ao_path = tex_dir / ao_name
+    assert ms_path.is_file() and ao_path.is_file(), f"Missing repacked PBR maps: {ms_path}, {ao_path}"
+
+    # Verify exact channel math inside the repacked PNGs!
+    px_script.write_text(CHECK_PNG_PIXEL_CODE, encoding="utf-8")
+    r_px = subprocess.run(
+        [str(BLENDER_EXE), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(px_script), "--", str(ms_path), str(ao_path), str(px_report)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert r_px.returncode == 0, f"Pixel check failed: {r_px.stderr}"
+    px_data = json.loads(px_report.read_text(encoding="utf-8"))
+    print("Repacked PNG Pixels:", json.dumps(px_data))
+    ms_px = px_data[ms_name]
+    ao_px = px_data[ao_name]
+    expected_met = (230 / 255.0) * 0.90  # ~0.8118
+    expected_smooth = 1.0 - (128 / 255.0) * 0.84  # ~0.5784
+    expected_ao = 180 / 255.0  # ~0.7059
+    assert abs(ms_px[0] - expected_met) < 0.02, f"Metallic channel R mismatch: got {ms_px[0]}, expected {expected_met}"
+    assert abs(ms_px[3] - expected_smooth) < 0.02, f"Smoothness channel A mismatch: got {ms_px[3]}, expected {expected_smooth}"
+    assert abs(ao_px[0] - expected_ao) < 0.02, f"AO channel R mismatch: got {ao_px[0]}, expected {expected_ao}"
+
+    # Verify Unity C# script wires MetallicSmoothness, AO, Linear sRGB=false, UV tiling, BumpScale, LinearToSrgbColor
+    cs = unity_cs.read_text(encoding="utf-8")
+    for token in (ms_name, ao_name, "_MetallicGlossMap", "_OcclusionMap", "_BumpScale", "sRGBTexture = false", "LinearToSrgbColor", "2.5000f, 1.8000f"):
+        assert token in cs, f"Unity C# missing `{token}`"
+    print("Full PBR ORM repacking (MetallicSmoothness R/A + AO + UV Tiling + NormalScale + Linear sRGB=false) verified!")
 
 
 if __name__ == "__main__":
