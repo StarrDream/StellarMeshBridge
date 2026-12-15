@@ -75,15 +75,24 @@ def _enable_dpi_awareness() -> None:
 
 def _attach_console_if_needed() -> None:
     """Attach to parent console when a windowed exe is invoked with CLI flags."""
-    if os.name != "nt":
-        return
-    if sys.stdout is None or sys.stderr is None:
+    if os.name == "nt" and (sys.stdout is None or sys.stderr is None):
         try:
             if ctypes.windll.kernel32.AttachConsole(-1):
                 if sys.stdout is None:
                     sys.stdout = open("CONOUT$", "w", errors="replace")
                 if sys.stderr is None:
                     sys.stderr = open("CONOUT$", "w", errors="replace")
+        except Exception:
+            pass
+
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            if hasattr(stream, "isatty") and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            else:
+                stream.reconfigure(errors="replace")
         except Exception:
             pass
 
