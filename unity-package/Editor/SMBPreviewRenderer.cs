@@ -18,13 +18,31 @@ namespace StellarMeshBridge.Editor
         public static bool RenderPreviewPng(
             string assetPath,
             string outputPngPath,
-            int width = 1024,
-            int height = 1024,
-            bool multiAngle = true,
-            float yawDeg = 35f,
-            float pitchDeg = 18f,
-            string clipName = null,
-            float normalizedTime = 0f,
+            out string error)
+        {
+            return RenderPreviewPng(
+                assetPath,
+                outputPngPath,
+                1024,
+                1024,
+                true,
+                35f,
+                18f,
+                null,
+                0f,
+                out error);
+        }
+
+        public static bool RenderPreviewPng(
+            string assetPath,
+            string outputPngPath,
+            int width,
+            int height,
+            bool multiAngle,
+            float yawDeg,
+            float pitchDeg,
+            string clipName,
+            float normalizedTime,
             out string error)
         {
             error = "";
