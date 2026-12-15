@@ -41,7 +41,7 @@ THREEJS_MODEL_SPEC_PROMPT = """你是一名资深 Three.js 3D 资产与技术美
    - 形态键（BlendShape）：`THREE.NumberKeyframeTrack('<MeshName>.morphTargetInfluences', times, values)`
 3. **时间轴与循环规范**：
    - 动画时长尽量采用 `0.1s` 的整数倍（如 `1.0s`、`1.5s`、`2.2s`、`3.2s`），以便在 30fps 游戏引擎时间轴中精确对齐整数帧。
-   - 循环动画（如待机、火焰燃烧）首尾关键帧状态必须无缝衔接。
+   - 循环动画（如待机、火焰燃烧）首尾关键帧状态必须无缝衔接，且动画名称建议包含 `Idle` / `Loop` / `Walk` / `Run` / `Flame` 等关键词（导入 Unity 时会自动勾选 `Loop Time` 循环播放）。
 4. **导出前必须重置为干净的静止姿态（Rest Pose）**：
    - 点击导出 `.glb` 时，先暂停预览并调用 `mixer.stopAllAction()`，将所有动画节点的 `position` / `rotation` / `scale` 及 `morphTargetInfluences` 精准恢复为初始静止姿态，调用 `exportRoot.updateMatrixWorld(true)` 后再执行 `GLTFExporter.parse(...)`；导出完成后恢复预览播放状态。
 

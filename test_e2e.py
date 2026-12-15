@@ -1,4 +1,4 @@
-"""End-to-end verification test for StellarMeshBridge.exe (v1.3.0)."""
+"""End-to-end verification test for StellarMeshBridge.exe (v1.3.1)."""
 
 from __future__ import annotations
 
@@ -474,7 +474,7 @@ def main() -> int:
         print("\n=== 8. Testing stylized Three.js flame VFX (Morph Target + TRS + Emissive) ===")
         verify_stylized_flame_vfx(tmp_p)
 
-        print("\n=== 9. Testing CLI --version (1.3.0) and --print-prompt ===")
+        print("\n=== 9. Testing CLI --version (1.3.1) and --print-prompt ===")
         verify_cli_prompt_and_version()
 
         print("\nALL E2E ASSERTIONS PASSED!")
@@ -829,9 +829,15 @@ def verify_multinode_threejs_animations(tmp_p: Path) -> None:
     assert r_conv.returncode == 0 and chest_fbx.exists(), f"Chest FBX conversion or subfolder packaging failed: {r_conv.stderr}"
     assert unity_script.exists(), f"Unity Auto-Animator Editor script missing: {unity_script}"
     cs_text = unity_script.read_text(encoding="utf-8")
-    assert "#if UNITY_EDITOR" in cs_text and "AnimatorController.CreateAnimatorControllerAtPath" in cs_text and "dark_treasure_chest.fbx" in cs_text, (
-        "Generated Unity Auto-Animator C# script missing expected constructs"
-    )
+    assert (
+        "#if UNITY_EDITOR" in cs_text
+        and "OnPreprocessAnimation" in cs_text
+        and "loopTime = true" in cs_text
+        and "InitializeOnLoadMethod" in cs_text
+        and "AnimatorController.CreateAnimatorControllerAtPath" in cs_text
+        and "dark_treasure_chest.fbx" in cs_text
+        and "AssetDatabase.DeleteAsset(controllerPath)" not in cs_text
+    ), "Generated Unity Auto-Animator C# script missing expected constructs or deletes controller GUID"
 
     r_ver = subprocess.run(
         [str(BLENDER_EXE), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(verify_script), "--", str(chest_glb), str(chest_fbx), str(report_json)],
@@ -968,7 +974,7 @@ def verify_stylized_flame_vfx(tmp_p: Path) -> None:
 def verify_cli_prompt_and_version() -> None:
     r_ver = subprocess.run([str(CONVERTER_EXE), "--version"], capture_output=True, text=True, errors="replace")
     print("CLI --version:", r_ver.stdout.strip())
-    assert r_ver.returncode == 0 and "1.3.0" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
+    assert r_ver.returncode == 0 and "1.3.1" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
 
     r_pr = subprocess.run([str(CONVERTER_EXE), "--print-prompt"], capture_output=True, text=True, errors="replace")
     assert r_pr.returncode == 0 and "GLTFExporter" in r_pr.stdout and "morphTargetInfluences" in r_pr.stdout, (
