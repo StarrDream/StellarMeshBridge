@@ -8,15 +8,17 @@ Author: 小梦 (QQ: 2649933509)
 
 from __future__ import annotations
 import json
+import math
 import os
 import re
+import struct
 import sys
 import tempfile
 import traceback
 from pathlib import Path
-from pathlib import Path
 
 import bpy
+from mathutils import Matrix, Quaternion, Vector
 
 
 def parse_args() -> dict:
@@ -77,9 +79,87 @@ def cleanup_importer_helpers() -> None:
         pass
 
 
+def read_gltf_rest_transforms(input_path: Path) -> dict[str, tuple[Vector, Quaternion, Vector]]:
+    """
+    Parse a .glb / .gltf file's JSON to obtain exact rest-pose local TRS
+    (in Blender Z-up coordinates) for uniquely named nodes.
+    Prevents Blender's glTF importer from leaving Clip #0's active frame
+    baked into the model's rest transforms.
+    """
+    ext = input_path.suffix.lower()
+    if ext not in (".glb", ".gltf"):
+        return {}
+    try:
+        raw = input_path.read_bytes()
+        if ext == ".glb":
+            if len(raw) < 20 or raw[:4] != b"glTF":
+                return {}
+            json_len = struct.unpack_from("<I", raw, 12)[0]
+            chunk_type = raw[16:20]
+            if chunk_type != b"JSON" or 20 + json_len > len(raw):
+                return {}
+            gltf = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+        else:
+            gltf = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {}
+
+    nodes = gltf.get("nodes") or []
+    name_counts: dict[str, int] = {}
+    for node in nodes:
+        nm = node.get("name")
+        if nm:
+            name_counts[nm] = name_counts.get(nm, 0) + 1
+
+    # Similarity matrix mapping glTF Y-up (x, y, z) -> Blender Z-up (x, -z, y)
+    c_mat = Matrix(
+        (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0, 0.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+    )
+    c_inv = c_mat.inverted()
+
+    rest_map: dict[str, tuple[Vector, Quaternion, Vector]] = {}
+    for node in nodes:
+        nm = node.get("name")
+        if not nm or name_counts.get(nm, 0) != 1:
+            continue
+        if "matrix" in node and len(node["matrix"]) == 16:
+            m_vals = node["matrix"]
+            # glTF matrix is column-major
+            m_gltf = Matrix(
+                (
+                    (m_vals[0], m_vals[4], m_vals[8], m_vals[12]),
+                    (m_vals[1], m_vals[5], m_vals[9], m_vals[13]),
+                    (m_vals[2], m_vals[6], m_vals[10], m_vals[14]),
+                    (m_vals[3], m_vals[7], m_vals[11], m_vals[15]),
+                )
+            )
+            m_bl = c_mat @ m_gltf @ c_inv
+            loc_bl, quat_bl, scale_bl = m_bl.decompose()
+            rest_map[nm] = (loc_bl, quat_bl, scale_bl)
+        else:
+            t = node.get("translation", [0.0, 0.0, 0.0])
+            r = node.get("rotation", [0.0, 0.0, 0.0, 1.0])  # glTF [x, y, z, w]
+            s = node.get("scale", [1.0, 1.0, 1.0])
+            loc_bl = Vector((float(t[0]), -float(t[2]), float(t[1])))
+            quat_bl = Quaternion((float(r[3]), float(r[0]), -float(r[2]), float(r[1]))).normalized()
+            scale_bl = Vector((float(s[0]), float(s[2]), float(s[1])))
+            rest_map[nm] = (loc_bl, quat_bl, scale_bl)
+
+    return rest_map
+
+
 def import_model(input_path: Path) -> None:
     ext = input_path.suffix.lower()
     if ext in (".glb", ".gltf"):
+        # Standard 30fps aligns game-engine animation durations (0.1s multiples) to exact integer frames
+        bpy.context.scene.render.fps = 30
+        bpy.context.scene.render.fps_base = 1.0
+        bpy.context.scene.frame_set(0)
         op = bpy.ops.import_scene.gltf
         kwargs = filter_operator_kwargs(
             op,
@@ -186,10 +266,6 @@ def inspect_scene() -> dict:
     }
 
 
-def extract_textures(tex_dir: Path) -> dict[str, str]:
-    """Save all scene images as lossless PNGs and return {image.name: saved_filename}."""
-    tex_dir.mkdir(parents=True, exist_ok=True)
-    saved_map: dict[str, str] = {}
 def _save_image_as_png(img, out_file: Path) -> bool:
     """Save a Blender image datablock to disk as a valid lossless PNG."""
     # Fast path: if already packed as genuine PNG bytes, write bit-for-bit losslessly
@@ -417,7 +493,381 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
     return manifest, warnings
 
 
-def export_model(output_path: Path, cfg: dict, stats: dict) -> list[str]:
+def _apply_rest_transform_to_object(ob, loc: Vector, quat: Quaternion, scale: Vector) -> None:
+    ob.location = loc.copy()
+    ob.rotation_quaternion = quat.copy()
+    euler_mode = ob.rotation_mode if ob.rotation_mode not in ("QUATERNION", "AXIS_ANGLE") else "XYZ"
+    ob.rotation_euler = quat.to_euler(euler_mode)
+    axis, angle = quat.to_axis_angle()
+    ob.rotation_axis_angle = (angle, axis.x, axis.y, axis.z)
+    ob.scale = scale.copy()
+
+
+def capture_animation_context(gltf_rest: dict[str, tuple[Vector, Quaternion, Vector]]) -> dict:
+    """
+    Snapshot all animation bindings (Blender 4.4+ Slotted Actions, NLA strips,
+    Object / Armature / ShapeKey targets) and establish an exact rest pose
+    before muting/clearing actions for clean unified FBX baking.
+    """
+    anim_objects: set = set()
+    anim_shape_keys: list[tuple] = []  # (mesh_obj, shape_keys_id)
+    obj_slot_map: dict[tuple, object] = {}
+    key_slot_map: dict[tuple, object] = {}
+    legacy_nla_clips: dict[str, list[tuple]] = {}
+
+    for ob in bpy.data.objects:
+        ad = ob.animation_data
+        if ad is not None:
+            anim_objects.add(ob)
+            if ad.action is not None:
+                sl = getattr(ad, "action_slot", None)
+                if sl is not None:
+                    obj_slot_map[(ob, ad.action)] = sl
+            for tr in ad.nla_tracks:
+                if tr.mute:
+                    continue
+                for st in tr.strips:
+                    if st.mute or st.action is None:
+                        continue
+                    sl = getattr(st, "action_slot", None)
+                    if sl is not None:
+                        obj_slot_map[(ob, st.action)] = sl
+                    clip_name = tr.name or st.name or st.action.name
+                    legacy_nla_clips.setdefault(clip_name, []).append(
+                        ("OBJECT", ob, st.action, float(st.frame_start), float(st.frame_end))
+                    )
+
+        if ob.type == "MESH" and ob.data and ob.data.shape_keys:
+            sk = ob.data.shape_keys
+            sk_ad = sk.animation_data
+            if sk_ad is not None:
+                anim_shape_keys.append((ob, sk))
+                if sk_ad.action is not None:
+                    sl = getattr(sk_ad, "action_slot", None)
+                    if sl is not None:
+                        key_slot_map[(sk, sk_ad.action)] = sl
+                for tr in sk_ad.nla_tracks:
+                    if tr.mute:
+                        continue
+                    for st in tr.strips:
+                        if st.mute or st.action is None:
+                            continue
+                        sl = getattr(st, "action_slot", None)
+                        if sl is not None:
+                            key_slot_map[(sk, st.action)] = sl
+                        clip_name = tr.name or st.name or st.action.name
+                        legacy_nla_clips.setdefault(clip_name, []).append(
+                            ("KEY", sk, st.action, float(st.frame_start), float(st.frame_end))
+                        )
+
+    # Clear active actions & mute NLA tracks so we can enforce exact rest pose
+    for ob in bpy.data.objects:
+        if ob.animation_data:
+            if ob.animation_data.is_property_readonly("action"):
+                try:
+                    ob.animation_data.use_tweak_mode = False
+                except Exception:
+                    pass
+            ob.animation_data.action = None
+            for tr in ob.animation_data.nla_tracks:
+                tr.mute = True
+        if ob.type == "MESH" and ob.data and ob.data.shape_keys and ob.data.shape_keys.animation_data:
+            sk_ad = ob.data.shape_keys.animation_data
+            if sk_ad.is_property_readonly("action"):
+                try:
+                    sk_ad.use_tweak_mode = False
+                except Exception:
+                    pass
+            sk_ad.action = None
+            for tr in sk_ad.nla_tracks:
+                tr.mute = True
+
+    rest_objects: dict = {}
+    for ob in bpy.data.objects:
+        if ob.type != "ARMATURE" and ob.name in gltf_rest:
+            loc, quat, scale = gltf_rest[ob.name]
+            _apply_rest_transform_to_object(ob, loc, quat, scale)
+        if ob.type == "ARMATURE" and getattr(ob, "pose", None):
+            for pb in ob.pose.bones:
+                pb.location = (0.0, 0.0, 0.0)
+                pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+                pb.rotation_euler = (0.0, 0.0, 0.0)
+                pb.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+                pb.scale = (1.0, 1.0, 1.0)
+        rest_objects[ob] = (
+            ob.location.copy(),
+            ob.rotation_quaternion.copy(),
+            ob.rotation_euler.copy(),
+            tuple(ob.rotation_axis_angle),
+            ob.scale.copy(),
+        )
+
+    rest_shape_keys: dict = {}
+    for ob in bpy.data.objects:
+        if ob.type == "MESH" and ob.data and ob.data.shape_keys:
+            sk = ob.data.shape_keys
+            for kb in sk.key_blocks[1:]:
+                kb.value = 0.0
+            rest_shape_keys[sk] = {kb.name: float(kb.value) for kb in sk.key_blocks[1:]}
+
+    bpy.context.scene.frame_set(0, subframe=0.0)
+
+    return {
+        "anim_objects": anim_objects,
+        "anim_shape_keys": anim_shape_keys,
+        "obj_slot_map": obj_slot_map,
+        "key_slot_map": key_slot_map,
+        "legacy_nla_clips": legacy_nla_clips,
+        "rest_objects": rest_objects,
+        "rest_shape_keys": rest_shape_keys,
+    }
+
+
+def restore_scene_rest_pose(anim_ctx: dict) -> None:
+    """Restore every object, pose bone, and shape key back to exact rest pose."""
+    for ob, (loc, quat, euler, axis_ang, scale) in anim_ctx["rest_objects"].items():
+        if ob.animation_data:
+            ob.animation_data.action = None
+        ob.location = loc.copy()
+        ob.rotation_quaternion = quat.copy()
+        ob.rotation_euler = euler.copy()
+        ob.rotation_axis_angle = axis_ang
+        ob.scale = scale.copy()
+        if ob.type == "ARMATURE" and getattr(ob, "pose", None):
+            for pb in ob.pose.bones:
+                pb.location = (0.0, 0.0, 0.0)
+                pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+                pb.rotation_euler = (0.0, 0.0, 0.0)
+                pb.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+                pb.scale = (1.0, 1.0, 1.0)
+
+    for sk, vals in anim_ctx["rest_shape_keys"].items():
+        if sk.animation_data:
+            sk.animation_data.action = None
+        for kb_name, val in vals.items():
+            kb = sk.key_blocks.get(kb_name)
+            if kb is not None:
+                kb.value = val
+
+
+def _validate_legacy_action_for_id(act, target_id) -> bool:
+    fcurves = getattr(act, "fcurves", None)
+    if not fcurves:
+        return False
+    for fc in fcurves:
+        dp = fc.data_path
+        if fc.array_index:
+            dp = f"{dp}[{fc.array_index}]"
+        try:
+            target_id.path_resolve(dp)
+        except Exception:
+            return False
+    return True
+
+
+def _compute_bake_frame_end(f_start: float, f_end: float) -> float:
+    span = f_end - f_start
+    if span <= 0.0:
+        return f_end
+    if span - math.floor(span) > 1e-4:
+        return f_start + float(math.ceil(span))
+    return f_end
+
+
+def _run_fbx_export_unified(op, kwargs: dict, anim_ctx: dict) -> bool:
+    """
+    Export FBX while ensuring multi-node, multi-clip, Armature, and ShapeKey
+    animations are baked as unified AnimationStacks (one stack per logical clip
+    such as `Open`, `Close`, `Idle_Open`) rather than Blender's default
+    per-object fragmentation (`LatchPivot|Open`, `LidPivot|Open`, ...).
+    Returns True if unified animation baking was used.
+    """
+    if not kwargs.get("bake_anim") or len(bpy.data.actions) == 0:
+        op(**kwargs)
+        return False
+
+    try:
+        from io_scene_fbx import export_fbx_bin
+    except Exception:
+        op(**kwargs)
+        return False
+
+    if not (hasattr(export_fbx_bin, "fbx_animations") and hasattr(export_fbx_bin, "fbx_animations_do")):
+        op(**kwargs)
+        return False
+
+    orig_fbx_animations = export_fbx_bin.fbx_animations
+    anim_objects = anim_ctx["anim_objects"]
+    anim_shape_keys = anim_ctx["anim_shape_keys"]
+    obj_slot_map = anim_ctx["obj_slot_map"]
+    key_slot_map = anim_ctx["key_slot_map"]
+    legacy_nla_clips = anim_ctx["legacy_nla_clips"]
+
+    def unified_fbx_animations(scene_data):
+        scene = scene_data.scene
+        animations = []
+        animated = set()
+        frame_start = 1e100
+        frame_end = -1e100
+
+        def _record_anim(anim):
+            nonlocal frame_start, frame_end
+            if anim is None:
+                return
+            animations.append(anim)
+            f_s_out, f_e_out = anim[4:6]
+            if f_s_out < frame_start:
+                frame_start = f_s_out
+            if f_e_out > frame_end:
+                frame_end = f_e_out
+            _astack_key, astack, _alayer_key, _name, _fs, _fe = anim
+            for elem_key, (_alayer, acurvenodes) in astack.items():
+                for fbx_prop in acurvenodes:
+                    animated.add((elem_key, fbx_prop))
+
+        anim_ob_wrappers = [
+            ob_obj
+            for ob_obj in scene_data.objects
+            if ob_obj.is_object and ob_obj.bdata in anim_objects
+        ]
+        anim_ob_set = set(anim_ob_wrappers)
+
+        has_slotted_actions = any(
+            hasattr(act, "slots") and len(act.slots) > 0 for act in bpy.data.actions
+        )
+
+        # Blender <4.4 legacy multi-object NLA grouping fallback
+        if not has_slotted_actions and legacy_nla_clips and len(anim_objects) > 1:
+            for clip_name, entries in legacy_nla_clips.items():
+                restore_scene_rest_pose(anim_ctx)
+                f_min = 1e100
+                f_max = -1e100
+                ref_act = None
+                for target_type, datablock, act, st_s, st_e in entries:
+                    if datablock.animation_data is None:
+                        continue
+                    datablock.animation_data.action = act
+                    if ref_act is None:
+                        ref_act = act
+                    a_s, a_e = act.frame_range
+                    f_min = min(f_min, float(a_s))
+                    f_max = max(f_max, float(a_e))
+                if ref_act is None or f_min > f_max:
+                    continue
+                f_e_bake = _compute_bake_frame_end(f_min, f_max)
+                scene.frame_set(int(f_min), subframe=f_min - int(f_min))
+                anim = export_fbx_bin.fbx_animations_do(
+                    scene_data,
+                    ref_act,
+                    f_min,
+                    f_e_bake,
+                    True,
+                    objects=anim_ob_set,
+                    force_keep=True,
+                )
+                if anim is not None:
+                    # Ensure AnimationStack uses the logical NLA clip name
+                    anim = (anim[0], anim[1], anim[2], clip_name.encode("utf-8"), anim[4], anim[5])
+                    _record_anim(anim)
+            restore_scene_rest_pose(anim_ctx)
+            scene.frame_set(0, subframe=0.0)
+            return animations, animated, frame_start, frame_end
+
+        # Blender 4.4+ Slotted Actions & standard single-action-per-clip baking
+        for act in bpy.data.actions:
+            restore_scene_rest_pose(anim_ctx)
+            slots = list(getattr(act, "slots", []))
+            bound_any = False
+
+            for ob_obj in anim_ob_wrappers:
+                ob = ob_obj.bdata
+                ad = ob.animation_data
+                if ad is None:
+                    continue
+                if slots:
+                    matched_slot = obj_slot_map.get((ob, act))
+                    if matched_slot is None:
+                        for sl in slots:
+                            if sl.target_id_type == "OBJECT" and sl.name_display == ob.name:
+                                matched_slot = sl
+                                break
+                    if matched_slot is None and len(slots) == 1 and slots[0].target_id_type == "OBJECT":
+                        if len(anim_ob_wrappers) == 1:
+                            matched_slot = slots[0]
+                    if matched_slot is not None:
+                        ad.action = act
+                        try:
+                            ad.action_slot = matched_slot
+                        except Exception:
+                            pass
+                        bound_any = True
+                else:
+                    if _validate_legacy_action_for_id(act, ob):
+                        ad.action = act
+                        bound_any = True
+
+            for ob, sk in anim_shape_keys:
+                sk_ad = sk.animation_data
+                if sk_ad is None:
+                    continue
+                if slots:
+                    matched_slot = key_slot_map.get((sk, act))
+                    if matched_slot is None:
+                        for sl in slots:
+                            if sl.target_id_type == "KEY" and sl.name_display in (ob.name, sk.name):
+                                matched_slot = sl
+                                break
+                    if matched_slot is None and len(slots) == 1 and slots[0].target_id_type == "KEY":
+                        if len(anim_shape_keys) == 1:
+                            matched_slot = slots[0]
+                    if matched_slot is not None:
+                        sk_ad.action = act
+                        try:
+                            sk_ad.action_slot = matched_slot
+                        except Exception:
+                            pass
+                        bound_any = True
+                else:
+                    if _validate_legacy_action_for_id(act, sk):
+                        sk_ad.action = act
+                        bound_any = True
+
+            if not bound_any:
+                continue
+
+            f_s, f_e = float(act.frame_range[0]), float(act.frame_range[1])
+            f_e_bake = _compute_bake_frame_end(f_s, f_e)
+            scene.frame_set(int(f_s), subframe=f_s - int(f_s))
+            anim = export_fbx_bin.fbx_animations_do(
+                scene_data,
+                act,
+                f_s,
+                f_e_bake,
+                True,
+                objects=anim_ob_set,
+                force_keep=True,
+            )
+            _record_anim(anim)
+
+        restore_scene_rest_pose(anim_ctx)
+        scene.frame_set(0, subframe=0.0)
+        return animations, animated, frame_start, frame_end
+
+    restore_scene_rest_pose(anim_ctx)
+    export_fbx_bin.fbx_animations = unified_fbx_animations
+    try:
+        op(**kwargs)
+    finally:
+        export_fbx_bin.fbx_animations = orig_fbx_animations
+    return True
+
+
+def export_model(
+    output_path: Path,
+    cfg: dict,
+    stats: dict,
+    gltf_rest: dict[str, tuple[Vector, Quaternion, Vector]] | None = None,
+) -> list[str]:
     warnings: list[str] = []
     out_format = cfg.get("output_format", "fbx").lower()
     preset = cfg.get("preset", "unity").lower()
@@ -523,10 +973,13 @@ def export_model(output_path: Path, cfg: dict, stats: dict) -> list[str]:
             "axis_up": axis_up,
         }
         kwargs = filter_operator_kwargs(op, raw_kwargs)
-        op(**kwargs)
+        anim_ctx = capture_animation_context(gltf_rest or {})
+        _run_fbx_export_unified(op, kwargs, anim_ctx)
 
     elif out_format == "obj":
         normalize_materials_for_legacy_export()
+        if gltf_rest:
+            capture_animation_context(gltf_rest)
         if hasattr(bpy.ops.wm, "obj_export"):
             op = bpy.ops.wm.obj_export
             kwargs = filter_operator_kwargs(
@@ -598,6 +1051,7 @@ def main() -> int:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         bpy.ops.wm.read_factory_settings(use_empty=True)
+        gltf_rest = read_gltf_rest_transforms(input_path)
         import_model(input_path)
 
         stats = inspect_scene()
@@ -629,7 +1083,7 @@ def main() -> int:
                 )
                 manifest_path_str = str(manifest_path)
 
-            export_warnings = export_model(output_path, cfg, stats)
+            export_warnings = export_model(output_path, cfg, stats, gltf_rest=gltf_rest)
         finally:
             if tmp_tex_ctx is not None:
                 tmp_tex_ctx.cleanup()

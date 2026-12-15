@@ -1,15 +1,19 @@
-"""End-to-end verification test for StellarMeshBridge.exe (v1.1.0)."""
+"""End-to-end verification test for StellarMeshBridge.exe (v1.2.0)."""
 
 from __future__ import annotations
 
 import json
+import math
+import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 BLENDER_EXE = Path(r"D:\WorkContent\blender_runtime\blender-4.5.17-windows-x64\blender.exe")
-CONVERTER_EXE = Path(r"D:\WorkContent\StellarMeshBridge.exe")
+_DIST_EXE = Path(__file__).resolve().parent / "dist" / "StellarMeshBridge.exe"
+_PARENT_EXE = Path(r"D:\WorkContent\StellarMeshBridge.exe")
+CONVERTER_EXE = _DIST_EXE if _DIST_EXE.is_file() else _PARENT_EXE
 
 GEN_GLB_CODE = r"""
 import json
@@ -317,6 +321,8 @@ def main() -> int:
             [
                 str(CONVERTER_EXE),
                 "--cli",
+                "--blender",
+                str(BLENDER_EXE),
                 "-i",
                 str(glb_path),
                 "-o",
@@ -405,6 +411,8 @@ def main() -> int:
             [
                 str(CONVERTER_EXE),
                 "--cli",
+                "--blender",
+                str(BLENDER_EXE),
                 "-i",
                 str(glb_path),
                 "-o",
@@ -442,7 +450,7 @@ def main() -> int:
 
         print("\n=== 5. Running StellarMeshBridge.exe (GLB -> OBJ + MTL map_Kd check) ===")
         r5 = subprocess.run(
-            [str(CONVERTER_EXE), "--cli", "-i", str(glb_path), "-o", str(obj_path), "--format", "obj"],
+            [str(CONVERTER_EXE), "--cli", "--blender", str(BLENDER_EXE), "-i", str(glb_path), "-o", str(obj_path), "--format", "obj"],
             capture_output=True,
             text=True,
             errors="replace",
@@ -459,6 +467,15 @@ def main() -> int:
 
         print("\n=== 6. Testing native Win32 WM_DROPFILES drag-and-drop ===")
         verify_win_dnd()
+
+        print("\n=== 7. Testing Three.js multi-node unrigged animations (chest: Open/Close/Idle_Open) ===")
+        verify_multinode_threejs_animations(tmp_p)
+
+        print("\n=== 8. Testing stylized Three.js flame VFX (Morph Target + TRS + Emissive) ===")
+        verify_stylized_flame_vfx(tmp_p)
+
+        print("\n=== 9. Testing CLI --version (1.2.0) and --print-prompt ===")
+        verify_cli_prompt_and_version()
 
         print("\nALL E2E ASSERTIONS PASSED!")
         return 0
@@ -541,6 +558,393 @@ def verify_win_dnd() -> None:
     assert [str(p) for p in received] == expected_all, f"DnD mismatch: {received}"
     assert not dt.enabled, "WinDropTarget did not detach cleanly on WM_DESTROY"
     print(f"Win32 WM_DROPFILES inside mainloop() verified (HWND={hex(dt.hwnd)}, paths={len(received)}, Unicode OK, clean WM_DESTROY detach OK)")
+
+
+def _build_threejs_chest_glb(out_path: Path) -> None:
+    """Synthesize a glTF 2.0 binary matching the Three.js DarkTreasureChest hierarchy & 3 clips."""
+    positions = [0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.4, 0.1]
+    buf_chunks = bytearray()
+    buffer_views = []
+    accessors = []
+
+    def add_accessor(fmt, values, comp_type, acc_type, target=None, min_max=False):
+        while len(buf_chunks) % 4 != 0:
+            buf_chunks.append(0)
+        offset = len(buf_chunks)
+        data = struct.pack("<" + fmt * len(values), *values)
+        buf_chunks.extend(data)
+        bv = {"buffer": 0, "byteOffset": offset, "byteLength": len(data)}
+        if target is not None:
+            bv["target"] = target
+        bv_idx = len(buffer_views)
+        buffer_views.append(bv)
+        cp = {"SCALAR": 1, "VEC3": 3, "VEC4": 4}[acc_type]
+        acc = {
+            "bufferView": bv_idx,
+            "componentType": comp_type,
+            "count": len(values) // cp,
+            "type": acc_type,
+        }
+        if min_max:
+            acc["min"] = [min(values[i::cp]) for i in range(cp)]
+            acc["max"] = [max(values[i::cp]) for i in range(cp)]
+        idx = len(accessors)
+        accessors.append(acc)
+        return idx
+
+    pos_acc = add_accessor("f", positions, 5126, "VEC3", target=34962, min_max=True)
+
+    def e2q(dx, dy, dz):
+        rx, ry, rz = math.radians(dx) / 2, math.radians(dy) / 2, math.radians(dz) / 2
+        cx, sx = math.cos(rx), math.sin(rx)
+        cy, sy = math.cos(ry), math.sin(ry)
+        cz, sz = math.cos(rz), math.sin(rz)
+        return [
+            sx * cy * cz + cx * sy * sz,
+            cx * sy * cz - sx * cy * sz,
+            cx * cy * sz + sx * sy * cz,
+            cx * cy * cz - sx * sy * sz,
+        ]
+
+    nodes = [
+        {"name": "DarkTreasureChest", "children": [1, 5]},
+        {"name": "ChestBase", "children": [2, 3, 4, 7]},
+        {"name": "LeftHandlePivot", "translation": [-0.628, 0.2952, 0.0], "mesh": 0},
+        {"name": "RightHandlePivot", "translation": [0.628, 0.2952, 0.0], "mesh": 0},
+        {"name": "RelicPivot", "translation": [0.0, 0.37, 0.02], "mesh": 0},
+        {"name": "LidPivot", "translation": [0.0, 0.48, -0.36], "children": [6, 8]},
+        {"name": "LatchPivot", "translation": [0.0, 0.012, 0.756], "mesh": 0},
+        {"name": "BaseWoodFloor", "translation": [0.0, 0.085, 0.0], "mesh": 0},
+        {"name": "LidStave_0", "translation": [0.0, 0.35, 0.37], "mesh": 0},
+    ]
+
+    def build_anim(name, tracks):
+        samplers, channels = [], []
+        for nidx, path, times, vals in tracks:
+            in_acc = add_accessor("f", times, 5126, "SCALAR", min_max=True)
+            flat = [c for e in vals for c in (e2q(*e) if path == "rotation" else e)]
+            out_acc = add_accessor("f", flat, 5126, "VEC4" if path == "rotation" else "VEC3")
+            s_idx = len(samplers)
+            samplers.append({"input": in_acc, "interpolation": "LINEAR", "output": out_acc})
+            channels.append({"sampler": s_idx, "target": {"node": nidx, "path": path}})
+        return {"name": name, "samplers": samplers, "channels": channels}
+
+    rX, rY, rZ = 0.0, 0.37, 0.02
+    # Put Close first to explicitly test rest-pose recovery when Clip #0 starts open
+    animations = [
+        build_anim(
+            "Close",
+            [
+                (5, "rotation", [0.0, 0.55, 0.82, 1.5], [[-99, 0, 0], [-48, 0, 0], [0, 0, 0], [0, 0, 0]]),
+                (6, "rotation", [0.0, 0.95, 1.18, 1.5], [[-68, 0, 0], [-68, 0, 0], [0, 0, 0], [0, 0, 0]]),
+                (2, "rotation", [0.0, 0.80, 0.96, 1.5], [[0, 0, 0], [0, 0, 0], [0, 0, -14], [0, 0, 0]]),
+                (3, "rotation", [0.0, 0.80, 0.96, 1.5], [[0, 0, 0], [0, 0, 0], [0, 0, 14], [0, 0, 0]]),
+                (4, "translation", [0.0, 0.35, 1.5], [[rX, rY + 0.035, rZ], [rX, rY, rZ], [rX, rY, rZ]]),
+                (4, "rotation", [0.0, 0.45, 1.5], [[0, 35, 0], [0, 0, 0], [0, 0, 0]]),
+            ],
+        ),
+        build_anim(
+            "Open",
+            [
+                (6, "rotation", [0.0, 0.35, 2.2], [[0, 0, 0], [-68, 0, 0], [-68, 0, 0]]),
+                (5, "rotation", [0.0, 0.85, 1.55, 2.2], [[0, 0, 0], [-52, 0, 0], [-104, 0, 0], [-99, 0, 0]]),
+                (2, "rotation", [0.0, 0.55, 1.15, 2.2], [[0, 0, 0], [0, 0, -10], [0, 0, 4], [0, 0, 0]]),
+                (3, "rotation", [0.0, 0.55, 1.15, 2.2], [[0, 0, 0], [0, 0, 10], [0, 0, -4], [0, 0, 0]]),
+                (4, "translation", [0.0, 1.1, 1.75, 2.2], [[rX, rY, rZ], [rX, rY, rZ], [rX, rY + 0.038, rZ], [rX, rY + 0.035, rZ]]),
+                (4, "rotation", [0.0, 1.1, 2.2], [[0, 0, 0], [0, 0, 0], [0, 35, 0]]),
+            ],
+        ),
+        build_anim(
+            "Idle_Open",
+            [
+                (5, "rotation", [0.0, 3.2], [[-99, 0, 0], [-99, 0, 0]]),
+                (6, "rotation", [0.0, 3.2], [[-68, 0, 0], [-68, 0, 0]]),
+                (4, "translation", [0.0, 0.8, 1.6, 2.4, 3.2], [[rX, rY + 0.035, rZ], [rX, rY + 0.052, rZ], [rX, rY + 0.035, rZ], [rX, rY + 0.022, rZ], [rX, rY + 0.035, rZ]]),
+                (4, "rotation", [0.0, 0.8, 1.6, 2.4, 3.2], [[0, 0, 0], [0, 90, 0], [0, 180, 0], [0, 270, 0], [0, 360, 0]]),
+            ],
+        ),
+    ]
+    gltf = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": nodes,
+        "meshes": [{"primitives": [{"attributes": {"POSITION": pos_acc}}]}],
+        "animations": animations,
+        "buffers": [{"byteLength": len(buf_chunks)}],
+        "bufferViews": buffer_views,
+        "accessors": accessors,
+    }
+    jb = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    while len(jb) % 4 != 0:
+        jb += b" "
+    while len(buf_chunks) % 4 != 0:
+        buf_chunks.append(0)
+    glb = bytearray()
+    glb.extend(struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(jb) + 8 + len(buf_chunks)))
+    glb.extend(struct.pack("<II", len(jb), 0x4E4F534A))
+    glb.extend(jb)
+    glb.extend(struct.pack("<II", len(buf_chunks), 0x004E4942))
+    glb.extend(buf_chunks)
+    out_path.write_bytes(glb)
+
+
+VERIFY_CHEST_CODE = r"""
+import json, math, sys
+from pathlib import Path
+import bpy
+from mathutils import Vector
+from io_scene_fbx import parse_fbx
+
+glb_path = Path(sys.argv[sys.argv.index("--") + 1])
+fbx_path = Path(sys.argv[sys.argv.index("--") + 2])
+out_json = Path(sys.argv[sys.argv.index("--") + 3])
+
+# 1. Inspect binary FBX AnimationStacks & rest transforms
+root, _ = parse_fbx.parse(str(fbx_path), use_namedtuple=True)
+objs_el = next(e for e in root.elems if e.id == b"Objects")
+stacks = sorted(e.props[1].decode("utf-8", "replace").split("\x00")[0] for e in objs_el.elems if e.id == b"AnimationStack")
+model_rest = {}
+for e in objs_el.elems:
+    if e.id == b"Model":
+        nm = e.props[1].decode("utf-8", "replace").split("\x00")[0]
+        props = {}
+        for ch in e.elems:
+            if ch.id == b"Properties70":
+                for p in ch.elems:
+                    if p.id == b"P" and p.props[0] in (b"Lcl Translation", b"Lcl Rotation"):
+                        props[p.props[0].decode()] = [round(float(x), 4) for x in p.props[4:7]]
+        model_rest[nm] = props
+
+# 2. Sample ground truth world-space transforms from GLB at 30fps
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.context.scene.render.fps = 30
+bpy.context.scene.frame_set(0)
+bpy.ops.import_scene.gltf(filepath=str(glb_path), merge_vertices=False, import_shading="NORMALS", bone_heuristic="BLENDER")
+
+check_nodes = ("DarkTreasureChest", "LidPivot", "LatchPivot", "LeftHandlePivot", "RightHandlePivot", "RelicPivot", "LidStave_0")
+clip_frames = {"Open": [0, 30, 66], "Close": [0, 22, 45], "Idle_Open": [0, 24, 48, 96]}
+
+def sample_glb(clip_name, frames):
+    act = bpy.data.actions[clip_name]
+    slots = list(getattr(act, "slots", []))
+    for ob in bpy.data.objects:
+        if ob.animation_data:
+            ob.animation_data.action = None
+            for tr in ob.animation_data.nla_tracks:
+                tr.mute = True
+            for sl in slots:
+                if sl.target_id_type == "OBJECT" and sl.name_display == ob.name:
+                    ob.animation_data.action = act
+                    ob.animation_data.action_slot = sl
+                    break
+    # Reset non-animated in this clip back to clean rest
+    if clip_name == "Idle_Open":
+        for nm in ("LeftHandlePivot", "RightHandlePivot"):
+            bpy.data.objects[nm].rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+    res = {}
+    for f in frames:
+        bpy.context.scene.frame_set(f, subframe=0.0)
+        res[f] = {
+            nm: (
+                list(bpy.data.objects[nm].matrix_world.to_translation()),
+                list(bpy.data.objects[nm].matrix_world.to_quaternion()),
+            )
+            for nm in check_nodes
+        }
+    return res
+
+gt = {c: sample_glb(c, fs) for c, fs in clip_frames.items()}
+
+# 3. Re-import FBX and compare world-space transforms across ALL 3 clips
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.context.scene.render.fps = 30
+bpy.ops.import_scene.fbx(filepath=str(fbx_path), use_anim=True)
+
+errors = {}
+for clip_name, frames in clip_frames.items():
+    f0 = None
+    for ob in bpy.data.objects:
+        if ob.animation_data:
+            ob.animation_data.action = None
+        match = bpy.data.actions.get(f"{ob.name}|{clip_name}")
+        if match:
+            if not ob.animation_data:
+                ob.animation_data_create()
+            ob.animation_data.action = match
+            if getattr(match, "slots", None) and len(match.slots) > 0:
+                ob.animation_data.action_slot = match.slots[0]
+            if f0 is None:
+                f0 = match.frame_range[0]
+    max_pos = 0.0
+    max_ang = 0.0
+    for f in frames:
+        bpy.context.scene.frame_set(int(f0 + f), subframe=0.0)
+        for nm in check_nodes:
+            gt_p, gt_q = gt[clip_name][f][nm]
+            ob = bpy.data.objects[nm]
+            p = ob.matrix_world.to_translation()
+            q = ob.matrix_world.to_quaternion()
+            perr = (p - Vector(gt_p)).length
+            dot = min(1.0, abs(q.w * gt_q[0] + q.x * gt_q[1] + q.y * gt_q[2] + q.z * gt_q[3]))
+            aerr = math.degrees(2.0 * math.acos(dot))
+            max_pos = max(max_pos, perr)
+            max_ang = max(max_ang, aerr)
+    errors[clip_name] = {"max_pos_err": round(max_pos, 6), "max_ang_err": round(max_ang, 4)}
+
+out_json.write_text(json.dumps({"stacks": stacks, "model_rest": model_rest, "errors": errors}, indent=2), encoding="utf-8")
+"""
+
+
+def verify_multinode_threejs_animations(tmp_p: Path) -> None:
+    chest_glb = tmp_p / "dark_treasure_chest.glb"
+    chest_fbx = tmp_p / "out_chest" / "dark_treasure_chest.fbx"
+    verify_script = tmp_p / "verify_chest.py"
+    report_json = tmp_p / "chest_verify.json"
+
+    _build_threejs_chest_glb(chest_glb)
+    verify_script.write_text(VERIFY_CHEST_CODE, encoding="utf-8")
+
+    r_conv = subprocess.run(
+        [str(CONVERTER_EXE), "--cli", "--blender", str(BLENDER_EXE), "-i", str(chest_glb), "-o", str(chest_fbx), "--preset", "unity"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    print(r_conv.stdout)
+    assert r_conv.returncode == 0 and chest_fbx.exists(), f"Chest FBX conversion failed: {r_conv.stderr}"
+
+    r_ver = subprocess.run(
+        [str(BLENDER_EXE), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(verify_script), "--", str(chest_glb), str(chest_fbx), str(report_json)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert r_ver.returncode == 0, f"Chest verify script failed: {r_ver.stderr}\n{r_ver.stdout}"
+
+    data = json.loads(report_json.read_text(encoding="utf-8"))
+    print("Chest FBX AnimationStacks:", data["stacks"])
+    print("Chest World-Space Errors:", json.dumps(data["errors"], ensure_ascii=False))
+    assert data["stacks"] == ["Close", "Idle_Open", "Open"], (
+        f"Expected exactly 3 unified AnimationStacks ['Close', 'Idle_Open', 'Open'], got {data['stacks']}"
+    )
+    # Verify exact closed rest pose even though Close was Clip #0
+    relic_rest_t = data["model_rest"]["RelicPivot"].get("Lcl Translation")
+    assert relic_rest_t is not None and abs(relic_rest_t[2] - 0.37) < 1e-3, (
+        f"RelicPivot rest pose drifted from 0.37: {relic_rest_t}"
+    )
+    lid_rest_r = data["model_rest"]["LidPivot"].get("Lcl Rotation", [0.0, 0.0, 0.0])
+    assert max(abs(x) for x in lid_rest_r) < 1e-2, f"LidPivot rest rotation should be closed (0,0,0), got {lid_rest_r}"
+
+    for clip_name, err in data["errors"].items():
+        assert err["max_pos_err"] < 1e-3, f"{clip_name} position error too large: {err}"
+        assert err["max_ang_err"] < 0.2, f"{clip_name} angular error too large: {err}"
+
+
+GEN_AND_CHECK_FLAME_CODE = r"""
+import json, sys
+from pathlib import Path
+import bpy
+from io_scene_fbx import parse_fbx
+
+mode = sys.argv[sys.argv.index("--") + 1]
+target_path = Path(sys.argv[sys.argv.index("--") + 2])
+
+if mode == "gen":
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.context.scene.render.fps = 30
+    bpy.ops.mesh.primitive_cone_add(vertices=8, radius1=0.18, depth=0.55, location=(0, 0, 0.275))
+    flame = bpy.context.active_object
+    flame.name = "VFX_FlameOuter"
+    flame.shape_key_add(name="Basis", from_mix=False)
+    sk = flame.shape_key_add(name="FlameFlicker", from_mix=False)
+    for v in sk.data:
+        if v.co.z > 0:
+            v.co.z += 0.22
+            v.co.x += 0.06
+
+    mat = bpy.data.materials.new("VFX_FlameMat")
+    mat.use_nodes = True
+    bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    bsdf.inputs["Base Color"].default_value = (1.0, 0.4, 0.05, 1.0)
+    bsdf.inputs["Emission Color"].default_value = (1.0, 0.5, 0.08, 1.0)
+    bsdf.inputs["Emission Strength"].default_value = 2.5
+    flame.data.materials.append(mat)
+
+    flame.scale = (1.0, 1.0, 1.0); flame.keyframe_insert("scale", frame=0)
+    flame.scale = (1.05, 1.05, 1.25); flame.keyframe_insert("scale", frame=15)
+    flame.scale = (1.0, 1.0, 1.0); flame.keyframe_insert("scale", frame=30)
+    sk.value = 0.0; sk.keyframe_insert("value", frame=0)
+    sk.value = 1.0; sk.keyframe_insert("value", frame=15)
+    sk.value = 0.0; sk.keyframe_insert("value", frame=30)
+
+    bpy.ops.export_scene.gltf(filepath=str(target_path), export_format="GLB", export_animations=True, export_morph=True)
+else:
+    out_json = Path(sys.argv[sys.argv.index("--") + 3])
+    root, _ = parse_fbx.parse(str(target_path), use_namedtuple=True)
+    objs_el = next(e for e in root.elems if e.id == b"Objects")
+    conns_el = next(e for e in root.elems if e.id == b"Connections")
+    stacks = [e.props[1].decode("utf-8", "replace").split("\x00")[0] for e in objs_el.elems if e.id == b"AnimationStack"]
+    curve_nodes = {e.props[0]: e.props[1].decode("utf-8", "replace").split("\x00")[0] for e in objs_el.elems if e.id == b"AnimationCurveNode"}
+    has_deform_percent = False
+    for c in conns_el.elems:
+        if len(c.props) > 3 and c.props[3] == b"DeformPercent" and c.props[1] in curve_nodes:
+            has_deform_percent = True
+    out_json.write_text(json.dumps({"stacks": stacks, "has_deform_percent": has_deform_percent}, indent=2), encoding="utf-8")
+"""
+
+
+def verify_stylized_flame_vfx(tmp_p: Path) -> None:
+    flame_script = tmp_p / "flame_vfx.py"
+    flame_glb = tmp_p / "stylized_flame.glb"
+    flame_fbx = tmp_p / "out_flame" / "stylized_flame.fbx"
+    flame_report = tmp_p / "flame_report.json"
+
+    flame_script.write_text(GEN_AND_CHECK_FLAME_CODE, encoding="utf-8")
+
+    r_gen = subprocess.run(
+        [str(BLENDER_EXE), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(flame_script), "--", "gen", str(flame_glb)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert r_gen.returncode == 0 and flame_glb.exists(), f"Flame GLB gen failed: {r_gen.stderr}"
+
+    r_conv = subprocess.run(
+        [str(CONVERTER_EXE), "--cli", "--blender", str(BLENDER_EXE), "-i", str(flame_glb), "-o", str(flame_fbx), "--preset", "unity", "--material-manifest"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    print(r_conv.stdout)
+    assert r_conv.returncode == 0 and flame_fbx.exists(), f"Flame FBX conv failed: {r_conv.stderr}"
+
+    r_chk = subprocess.run(
+        [str(BLENDER_EXE), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(flame_script), "--", "check", str(flame_fbx), str(flame_report)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert r_chk.returncode == 0, f"Flame FBX check failed: {r_chk.stderr}"
+    fdata = json.loads(flame_report.read_text(encoding="utf-8"))
+    print("Flame FBX Check:", json.dumps(fdata, ensure_ascii=False))
+    assert len(fdata["stacks"]) == 1, f"Expected 1 unified AnimationStack for flame VFX, got {fdata['stacks']}"
+    assert fdata["has_deform_percent"], "Expected BlendShape/MorphTarget DeformPercent animation curve in flame FBX"
+
+
+def verify_cli_prompt_and_version() -> None:
+    r_ver = subprocess.run([str(CONVERTER_EXE), "--version"], capture_output=True, text=True, errors="replace")
+    print("CLI --version:", r_ver.stdout.strip())
+    assert r_ver.returncode == 0 and "1.2.0" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
+
+    r_pr = subprocess.run([str(CONVERTER_EXE), "--print-prompt"], capture_output=True, text=True, errors="replace")
+    assert r_pr.returncode == 0 and "GLTFExporter" in r_pr.stdout and "morphTargetInfluences" in r_pr.stdout, (
+        f"Unexpected --print-prompt output (code={r_pr.returncode}, len={len(r_pr.stdout)})"
+    )
+    print(f"CLI --print-prompt verified ({len(r_pr.stdout)} chars)")
 
 
 if __name__ == "__main__":

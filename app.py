@@ -34,11 +34,12 @@ from converter import (
     convert_single_file,
     resolve_output_path,
 )
+from threejs_prompt import THREEJS_MODEL_SPEC_PROMPT
 from win_dnd import WinDropTarget
 
 APP_TITLE = "3D 模型高保真转换工具（GLB / GLTF → Unity / UE / Godot）"
 APP_REPO_NAME = "StellarMeshBridge"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 APP_AUTHOR = "小梦"
 APP_CONTACT_QQ = "2649933509"
 
@@ -128,6 +129,7 @@ def run_cli(argv: list[str]) -> int:
         version=f"3D 模型高保真转换工具 ({APP_REPO_NAME}) v{APP_VERSION} | 作者: {APP_AUTHOR} | QQ: {APP_CONTACT_QQ}",
     )
     parser.add_argument("--cli", action="store_true", help="强制命令行无界面模式")
+    parser.add_argument("--print-prompt", action="store_true", help="输出 Three.js 建模与特效规范提示词并退出")
     parser.add_argument("--detect-blender", action="store_true", help="检测当前可用 Blender 环境并退出")
     parser.add_argument("--install-blender", action="store_true", help="下载并安装便携版 Blender 4.5 LTS")
     parser.add_argument("--local-zip", type=str, default=None, help="配合 --install-blender 使用本地 Blender ZIP 包离线安装")
@@ -146,6 +148,10 @@ def run_cli(argv: list[str]) -> int:
     parser.add_argument("--scale", type=float, default=1.0, help="全局缩放系数 (默认 1.0)")
 
     args = parser.parse_args(argv)
+
+    if args.print_prompt:
+        print(THREEJS_MODEL_SPEC_PROMPT)
+        return 0
 
     if args.detect_blender:
         info = detect_blender(args.blender)
@@ -338,6 +344,9 @@ def run_gui(initial_paths: list[Path]) -> int:
             self.env_prog_bar = ttk.Progressbar(env_frame, variable=self.env_prog_var, maximum=100.0)
             self.env_prog_bar.pack(fill="x", pady=(8, 0))
 
+            self.env_detail_var = tk.StringVar(value="")
+            ttk.Label(env_frame, textvariable=self.env_detail_var, foreground="#555555").pack(anchor="w", pady=(4, 0))
+
             # --- 2. Input / Output Frame ---
             io_frame = ttk.LabelFrame(
                 outer,
@@ -378,7 +387,6 @@ def run_gui(initial_paths: list[Path]) -> int:
                 value="提示：支持 .glb / .gltf / .obj / .fbx，可将单个/多个文件或整个文件夹直接拖拽到此窗口中（按 Delete 键可移除选中项）。"
             )
             ttk.Label(io_frame, textvariable=self.drop_hint_var, foreground="#555555").pack(anchor="w", pady=(4, 0))
-            list_scroll.pack(side="right", fill="y")
 
             out_row = ttk.Frame(io_frame)
             out_row.pack(fill="x", pady=(8, 0))
@@ -500,7 +508,7 @@ def run_gui(initial_paths: list[Path]) -> int:
             self.log_text.tag_configure("WARN", foreground="#f2c94c")
             self.log_text.tag_configure("ERR", foreground="#ff6b6b")
 
-            # --- Footer / Author Info ---
+            # --- Footer / Author Info & Three.js Prompt Copy ---
             footer = ttk.Frame(outer)
             footer.pack(fill="x", pady=(6, 0))
             ttk.Label(
@@ -514,6 +522,76 @@ def run_gui(initial_paths: list[Path]) -> int:
                 command=self._on_copy_qq,
                 width=10,
             ).pack(side="right")
+            ttk.Button(
+                footer,
+                text="查看规范",
+                command=self._on_preview_prompt,
+                width=10,
+            ).pack(side="right", padx=(0, 6))
+            self.btn_copy_prompt = ttk.Button(
+                footer,
+                text="复制 Three.js 规范提示词",
+                command=self._on_copy_prompt,
+                style="Accent.TButton",
+            )
+            self.btn_copy_prompt.pack(side="right", padx=(0, 6))
+
+        def _on_copy_prompt(self) -> None:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(THREEJS_MODEL_SPEC_PROMPT)
+                self.root.update_idletasks()
+                self._log(
+                    "[规范] 已复制 Three.js 建模/动画/特效规范提示词到剪贴板，可直接粘贴给 AI 生成标准 GLB 模型。",
+                    "OK",
+                )
+                self.btn_copy_prompt.configure(text="已复制规范 ✓")
+                self.root.after(2000, lambda: self.btn_copy_prompt.configure(text="复制 Three.js 规范提示词"))
+            except Exception as exc:
+                self._log(f"[规范] 复制失败：{exc}", "WARN")
+
+        def _on_preview_prompt(self) -> None:
+            win = tk.Toplevel(self.root)
+            win.title("Three.js 建模、动画与特效生成规范提示词")
+            win.geometry("760x580")
+            win.minsize(600, 420)
+            win.transient(self.root)
+
+            frame = ttk.Frame(win, padding=12)
+            frame.pack(fill="both", expand=True)
+
+            ttk.Label(
+                frame,
+                text="将以下规范提示词直接发给 AI，可确保生成的 Three.js 模型、多节点动画与网格特效 100% 兼容 GLB → Unity/UE/Godot FBX 无损转换：",
+                foreground="#333333",
+                wraplength=720,
+            ).pack(anchor="w", pady=(0, 8))
+
+            txt = scrolledtext.ScrolledText(
+                frame,
+                wrap="word",
+                font=("Microsoft YaHei UI", 9),
+            )
+            txt.pack(fill="both", expand=True)
+            txt.insert("1.0", THREEJS_MODEL_SPEC_PROMPT)
+            txt.configure(state="disabled")
+
+            btn_bar = ttk.Frame(frame)
+            btn_bar.pack(fill="x", pady=(10, 0))
+
+            def _copy_and_feedback():
+                self._on_copy_prompt()
+                copy_btn.configure(text="已复制到剪贴板 ✓")
+                win.after(1800, lambda: copy_btn.configure(text="一键复制全部规范"))
+
+            copy_btn = ttk.Button(
+                btn_bar,
+                text="一键复制全部规范",
+                command=_copy_and_feedback,
+                style="Accent.TButton",
+            )
+            copy_btn.pack(side="left")
+            ttk.Button(btn_bar, text="关闭", command=win.destroy, width=10).pack(side="right")
 
         def _on_copy_qq(self) -> None:
             try:
@@ -853,6 +931,7 @@ def main() -> int:
     argv = sys.argv[1:]
     cli_flags = {
         "--cli",
+        "--print-prompt",
         "--detect-blender",
         "--install-blender",
         "-i",

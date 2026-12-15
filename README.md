@@ -42,14 +42,14 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
    - `FBX_SCALE_ALL` + `-Z Forward / Y Up`，避免进 Unity 出现 100 倍缩放与朝向错乱
    - `bake_space_transform = False`：保护骨骼蒙皮与动画不被旋转烘焙破坏
    - `bake_anim_simplify_factor = 0.0`：默认零抽帧无损烘焙，逐帧保留动画曲线
-   - `bake_anim_use_all_actions = True` 且 `bake_anim_use_nla_strips = False`：完整保留多段动画且不重复
+   - **统一多节点 / 骨骼 / 形态键动画打包（修复 Three.js 无骨骼多节点动画拆碎与坐标偏移）**：自动按 30fps 对齐 glTF 动画时间轴、恢复精确 glTF Rest Pose，并将多节点层级动画（如宝箱盖/锁扣/拉环/宝石协同动画）、骨骼动画与形态键（BlendShape）动画统一导出为干净的独立 FBX 动画片段（不再被 Blender 拆碎成 `节点|动画` 残缺片段）
    - 自动清理 Blender glTF 导入器生成的 `glTF_not_exported`（`Icosphere`）骨骼辅助网格，避免导入引擎后多出杂余 Mesh
    - 自动识别含 **BlendShape / Morph Target (`Shape Keys`)** 的网格，导出时自动关闭 `use_mesh_modifiers` 防止形态键被静默剥离
    - `mesh_smooth_type = 'FACE'` + `use_tspace = True`：保留平滑组与切线空间
    - 可选**同时提取无损 PNG 贴图目录**及 **PBR 材质参数清单 (`materials.json`)**，便于进 Unity 后使用原生 `TextureImporter` 压缩（ASTC/BC7）与材质还原
    - **修复 GLB 转 FBX 多贴图路径与内嵌丢失**：导出前自动将内置打包贴图实体化为唯一无损 PNG 并重绑 `filepath`，彻底解决 Blender 导出 FBX 时所有贴图撞车成裸 `*.fbm` 目录、丢贴图以及进 Unity 发灰（`DiffuseColor=0.8`）和带染色系数丢贴图的问题
    - **支持原生窗口拖拽**：基于 Windows 原生 `WM_DROPFILES`（零第三方依赖），可直接把单个/多个模型或整个目录拖入窗口，同时保留按钮选取与 `Delete` 快捷键移除
-   - 可选**同时提取无损 PNG 贴图目录**及 **PBR 材质参数清单 (`materials.json`)**，便于进 Unity 后使用原生 `TextureImporter` 压缩（ASTC/BC7）与材质还原
+   - **内置「一键复制 Three.js 建模规范提示词」**：界面底部提供一键复制与预览弹窗，可直接发给 AI 生成 100% 兼容 GLB → Unity/UE/Godot FBX 的 Three.js 模型、标准动画及风格化网格特效
    - 每个文件转换后自动统计并输出：网格数、顶点数、三角面数、材质数、贴图数、骨骼数、BlendShape 数、动画列表与兼容性提示。
 
 ---
@@ -59,6 +59,9 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```powershell
 # 查看版本与作者信息
 .\StellarMeshBridge.exe --version
+
+# 输出 Three.js 建模/动画/特效规范提示词
+.\StellarMeshBridge.exe --print-prompt
 
 # 检测本机 Blender 环境
 .\StellarMeshBridge.exe --detect-blender
@@ -83,6 +86,7 @@ StellarMeshBridge/
 ├── blender_env.py      # Blender 环境探测、4.5 LTS 便携版下载/SHA-256 校验与离线解压
 ├── blender_worker.py   # 无头 Blender 核心转换脚本（支持版本兼容参数过滤）
 ├── converter.py        # 批量调度器与子进程控制
+├── threejs_prompt.py   # Three.js 建模、动画与可导出特效规范提示词模板
 ├── win_dnd.py          # Windows 原生 WM_DROPFILES 窗口拖拽模块（零第三方依赖）
 ├── build.ps1           # 独立 venv + PyInstaller 单文件打包脚本
 ├── version_info.txt    # Windows EXE 版本与署名元数据
@@ -95,7 +99,8 @@ StellarMeshBridge/
 
 ## 关于“无损转换”的客观边界说明
 
-- **几何与骨骼动画**：顶点数、UV、平滑组、蒙皮权重、骨骼层级、BlendShape 与多段动画关键帧（`Simplify = 0`）均可高保真保留。
+- **几何与骨骼/节点动画**：顶点数、UV、平滑组、蒙皮权重、骨骼层级、多节点层级协同动画、BlendShape 与多段动画关键帧（`Simplify = 0`）均可高保真保留。
+- **特效边界**：`THREE.Points` 粒子、自定义 GLSL `ShaderMaterial` 与 JS `animate()` 驱动的灯光闪烁无法跨 glTF/FBX 保留；如需可导出特效（如风格化火焰），请按工具内置规范提示词使用**多层网格 + 标准 `AnimationClip` / `MorphTarget` + PBR 自发光/透明贴图**，或预留空节点挂点进引擎挂接原生粒子。
 - **材质协议差异**：FBX 规范原生仅支持传统 Phong/Lambert 模型，无法直接承载 glTF 2.0 的高级 PBR 扩展（如 Clearcoat、Transmission、双面标记或合并 ORM 贴图通道）。开启「额外提取无损 PNG 贴图」+「导出 PBR 材质清单 (`materials.json`)」后，可在 Unity / UE 材质球中按清单精准还原。
 
 ---
