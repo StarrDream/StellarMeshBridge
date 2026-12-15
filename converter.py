@@ -37,6 +37,7 @@ class ConvertOptions:
     global_scale: float = 1.0
     wrap_in_folder: bool = True
     generate_unity_animator: bool = False
+    unity_plugin_mode: bool = False
 
 
 @dataclass
@@ -52,6 +53,21 @@ class ConversionResult:
     textures_dir: Optional[str] = None
     material_manifest: Optional[str] = None
     unity_animator_script: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "input": str(self.input_path),
+            "output": str(self.output_path),
+            "elapsed_sec": round(self.elapsed_sec, 3),
+            "output_size_bytes": self.output_size_bytes,
+            "stats": self.stats,
+            "warnings": self.warnings,
+            "error": self.error,
+            "textures_dir": self.textures_dir,
+            "material_manifest": self.material_manifest,
+            "unity_animator_script": self.unity_animator_script,
+        }
 
 
 LogCallback = Callable[[str, str], None]  # (level, message)
@@ -136,21 +152,25 @@ def convert_single_file(
         job_cfg_path = tmp_path / "job.json"
         report_path = tmp_path / "report.json"
 
+        effective_extract = options.extract_textures or options.unity_plugin_mode
+        effective_manifest = options.export_material_manifest or options.unity_plugin_mode
+        effective_gen_script = options.generate_unity_animator and not options.unity_plugin_mode
+
         job_payload = {
             "input": str(input_path),
             "output": str(output_path),
             "output_format": options.output_format,
             "preset": options.preset,
             "embed_textures": options.embed_textures,
-            "extract_textures": options.extract_textures,
-            "export_material_manifest": options.export_material_manifest,
+            "extract_textures": effective_extract,
+            "export_material_manifest": effective_manifest,
             "export_animations": options.export_animations,
             "simplify_anim": options.simplify_anim,
             "add_leaf_bones": options.add_leaf_bones,
             "preserve_shape_keys": options.preserve_shape_keys,
             "triangulate": options.triangulate,
             "global_scale": options.global_scale,
-            "generate_unity_animator": options.generate_unity_animator,
+            "generate_unity_animator": effective_gen_script,
             "report_path": str(report_path),
         }
         job_cfg_path.write_text(
@@ -233,7 +253,7 @@ def convert_single_file(
                 unity_script_str: Optional[str] = None
 
                 if (
-                    options.generate_unity_animator
+                    effective_gen_script
                     and options.preset.lower() == "unity"
                     and options.output_format.lower() == "fbx"
                 ):

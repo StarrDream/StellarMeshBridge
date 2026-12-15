@@ -87,6 +87,18 @@ def get_portable_root() -> Path:
     return get_app_dir() / PORTABLE_RUNTIME_DIRNAME
 
 
+def get_shared_portable_root() -> Path:
+    """
+    Global user-level portable runtime shared by GUI, CLI, MCP Server,
+    and Unity UPM plugins across all Unity projects.
+    """
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    return base / "StellarMeshBridge" / PORTABLE_RUNTIME_DIRNAME
+
+
 def load_config() -> dict:
     cfg_path = get_config_path()
     if cfg_path.exists():
@@ -159,6 +171,10 @@ def detect_blender(custom_path: Optional[str] = None) -> Optional[BlenderInfo]:
     portable_exe = _find_portable_blender(get_portable_root())
     if portable_exe:
         candidates.append((portable_exe, "便携版运行时"))
+
+    shared_exe = _find_portable_blender(get_shared_portable_root())
+    if shared_exe:
+        candidates.append((shared_exe, "全局共享便携版"))
 
     cfg = load_config()
     saved_path = cfg.get("blender_path")
@@ -596,13 +612,14 @@ def install_blender_portable(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_event: Optional[threading.Event] = None,
     local_zip_path: Optional[Path] = None,
+    shared: bool = False,
 ) -> BlenderInfo:
     """
     Download (or use local ZIP) and install Blender 4.5 LTS portable runtime.
     Supports HTTP Range resume, automatic retries, and domestic mirror fallback.
     Returns verified BlenderInfo.
     """
-    root = target_root or get_portable_root()
+    root = target_root or (get_shared_portable_root() if shared else get_portable_root())
     root.mkdir(parents=True, exist_ok=True)
 
     cleanup_zip = False

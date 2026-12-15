@@ -1,0 +1,28 @@
+{
+  "name": "com.starrdream.stellarmeshbridge",
+  "version": "1.7.0",
+  "displayName": "StellarMeshBridge — High-Fidelity 3D Asset & AI Bridge",
+  "description": "High-fidelity GLB/GLTF/OBJ/FBX to Unity PBR/Animation/Prefab pipeline with zero script recompilation, pipeline-adaptive URP/HDRP/Built-in shaders, HDRP MaskMap auto-packing, Unity 2022.3 LTS & Unity 6 support, and built-in localhost AI/MCP Editor Bridge.",
+  "unity": "2022.3",
+  "keywords": [
+    "glb",
+    "gltf",
+    "fbx",
+    "blender",
+    "pbr",
+    "urp",
+    "hdrp",
+    "threejs",
+    "mcp",
+    "ai"
+  ],
+  "author": {
+    "name": "小梦 (StarrDream)",
+    "url": "https://github.com/StarrDream/StellarMeshBridge"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/StarrDream/StellarMeshBridge.git"
+  }
+}

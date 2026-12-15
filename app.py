@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import os
 import sys
 import threading
@@ -43,7 +44,7 @@ from win_dnd import WinDropTarget
 
 APP_TITLE = "3D 模型高保真转换工具（GLB / GLTF → Unity / UE / Godot）"
 APP_REPO_NAME = "StellarMeshBridge"
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.7.0"
 APP_AUTHOR = "小梦"
 APP_CONTACT_QQ = "2649933509"
 
@@ -161,65 +162,134 @@ def run_cli(argv: list[str]) -> int:
     parser.add_argument("--triangulate", action="store_true", help="导出三角化网格（不含形态键的网格）")
     parser.add_argument("--scale", type=float, default=1.0, help="全局缩放系数 (默认 1.0)")
     parser.add_argument("--unity-animator", action="store_true", help="为 Unity FBX 生成默认 Animator + 预制体自动构建脚本 (Editor/*.cs)")
+    parser.add_argument("--unity-plugin-mode", action="store_true", help="Unity UPM 插件模式：导出 FBX + 独立贴图 + materials.json，不生成重复的单模型 Editor/*.cs 脚本")
+    parser.add_argument("--shared-blender", action="store_true", help="配合 --install-blender 将便携版 Blender 安装至全局共享目录 (%LOCALAPPDATA%\\StellarMeshBridge\\blender_runtime)")
+    parser.add_argument("--json", dest="json_output", action="store_true", help="以结构化 JSON 输出执行结果（便于 AI / Unity 插件 / CI 自动化调用）")
     parser.add_argument("--no-subfolder", action="store_true", help="目录输出时不按模型名创建独立子文件夹")
 
     args = parser.parse_args(argv)
 
+    def _emit_json(payload: dict) -> None:
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+
     if args.print_prompt:
-        print(load_threejs_prompt().prompt_text)
+        loaded = load_threejs_prompt()
+        if args.json_output:
+            _emit_json({
+                "ok": True,
+                "source": loaded.source_label,
+                "source_path": str(loaded.source_path) if loaded.source_path else None,
+                "prompt": loaded.prompt_text,
+            })
+        else:
+            print(loaded.prompt_text)
         return 0
 
     if args.update_prompt:
         try:
             saved_path, source_name, loaded = sync_prompt_from_remote()
-            print(f"[OK] 已从 {source_name} 同步最新提示词 ({len(loaded.prompt_text)} 字符) -> {saved_path}")
+            if args.json_output:
+                _emit_json({
+                    "ok": True,
+                    "source": source_name,
+                    "saved_path": str(saved_path),
+                    "chars": len(loaded.prompt_text),
+                })
+            else:
+                print(f"[OK] 已从 {source_name} 同步最新提示词 ({len(loaded.prompt_text)} 字符) -> {saved_path}")
             return 0
         except Exception as exc:
-            print(f"[ERROR] 更新提示词失败: {exc}", file=sys.stderr)
+            if args.json_output:
+                _emit_json({"ok": False, "error": str(exc)})
+            else:
+                print(f"[ERROR] 更新提示词失败: {exc}", file=sys.stderr)
             return 1
 
     if args.detect_blender:
         info = detect_blender(args.blender)
         if info:
-            print(f"[OK] Blender {info.version} ({info.source}): {info.path}")
+            if args.json_output:
+                _emit_json({
+                    "ok": True,
+                    "found": True,
+                    "version": info.version,
+                    "source": info.source,
+                    "path": str(info.path),
+                })
+            else:
+                print(f"[OK] Blender {info.version} ({info.source}): {info.path}")
             return 0
-        print("[MISSING] 未检测到 Blender，可运行 `--install-blender` 自动安装便携版。")
+        if args.json_output:
+            _emit_json({"ok": False, "found": False, "error": "未检测到 Blender"})
+        else:
+            print("[MISSING] 未检测到 Blender，可运行 `--install-blender` 自动安装便携版。")
         return 2
 
     if args.install_blender:
         def _cb(stage, cur, total, speed, msg):
-            print(f"[{stage}] {msg}", flush=True)
+            if args.json_output:
+                print(f"[{stage}] {msg}", file=sys.stderr, flush=True)
+            else:
+                print(f"[{stage}] {msg}", flush=True)
 
         try:
             local_zip = Path(args.local_zip) if args.local_zip else None
-            info = install_blender_portable(progress_cb=_cb, local_zip_path=local_zip)
-            print(f"[OK] Blender 便携环境安装完成: Blender {info.version} -> {info.path}")
+            info = install_blender_portable(
+                progress_cb=_cb,
+                local_zip_path=local_zip,
+                shared=args.shared_blender,
+            )
+            if args.json_output:
+                _emit_json({
+                    "ok": True,
+                    "version": info.version,
+                    "source": info.source,
+                    "path": str(info.path),
+                })
+            else:
+                print(f"[OK] Blender 便携环境安装完成: Blender {info.version} -> {info.path}")
             return 0
         except Exception as exc:
-            print(f"[ERROR] 安装失败: {exc}", file=sys.stderr)
+            if args.json_output:
+                _emit_json({"ok": False, "error": str(exc)})
+            else:
+                print(f"[ERROR] 安装失败: {exc}", file=sys.stderr)
             return 1
 
     if not args.input:
-        parser.print_help()
+        if args.json_output:
+            _emit_json({"ok": False, "error": "未提供输入文件或目录 (--input)"})
+        else:
+            parser.print_help()
         return 1
 
     info = detect_blender(args.blender)
     if not info:
-        print("[ERROR] 未找到可用的 Blender 环境。请先执行 `--install-blender` 或用 `--blender` 指定路径。", file=sys.stderr)
+        err_msg = "未找到可用的 Blender 环境。请先执行 `--install-blender` 或用 `--blender` 指定路径。"
+        if args.json_output:
+            _emit_json({"ok": False, "error": err_msg})
+        else:
+            print(f"[ERROR] {err_msg}", file=sys.stderr)
         return 2
 
-    print(f"[INFO] 使用 Blender {info.version} ({info.source}): {info.path}")
+    if not args.json_output:
+        print(f"[INFO] 使用 Blender {info.version} ({info.source}): {info.path}")
     items = collect_input_files([Path(p) for p in args.input], recursive=True)
     if not items:
-        print("[ERROR] 未找到可转换的模型文件 (.glb/.gltf/.obj/.fbx)。", file=sys.stderr)
+        err_msg = "未找到可转换的模型文件 (.glb/.gltf/.obj/.fbx)。"
+        if args.json_output:
+            _emit_json({"ok": False, "error": err_msg})
+        else:
+            print(f"[ERROR] {err_msg}", file=sys.stderr)
         return 1
 
+    plugin_mode = bool(args.unity_plugin_mode)
     options = ConvertOptions(
-        output_format=args.format,
-        preset=args.preset,
+        output_format="fbx" if plugin_mode else args.format,
+        preset="unity" if plugin_mode else args.preset,
         embed_textures=not args.no_embed_textures,
-        extract_textures=args.extract_textures,
-        export_material_manifest=args.material_manifest,
+        extract_textures=args.extract_textures or plugin_mode,
+        export_material_manifest=args.material_manifest or plugin_mode,
         export_animations=not args.no_animations,
         simplify_anim=args.simplify_anim,
         add_leaf_bones=args.add_leaf_bones,
@@ -227,7 +297,8 @@ def run_cli(argv: list[str]) -> int:
         triangulate=args.triangulate,
         global_scale=args.scale,
         wrap_in_folder=not args.no_subfolder,
-        generate_unity_animator=args.unity_animator,
+        generate_unity_animator=args.unity_animator and not plugin_mode,
+        unity_plugin_mode=plugin_mode,
     )
 
     single_explicit_out: Optional[Path] = None
@@ -241,6 +312,7 @@ def run_cli(argv: list[str]) -> int:
 
     ok_count = 0
     fail_count = 0
+    results_json: list[dict] = []
 
     for idx, (src, base_root) in enumerate(items, start=1):
         dst = (
@@ -254,24 +326,41 @@ def run_cli(argv: list[str]) -> int:
                 wrap_in_folder=options.wrap_in_folder,
             )
         )
-        print(f"[{idx}/{len(items)}] 转换中: {src.name} -> {dst}", flush=True)
+        if args.json_output:
+            print(f"[{idx}/{len(items)}] 转换中: {src.name} -> {dst}", file=sys.stderr, flush=True)
+        else:
+            print(f"[{idx}/{len(items)}] 转换中: {src.name} -> {dst}", flush=True)
         res = convert_single_file(info.path, src, dst, options)
+        results_json.append(res.to_dict())
         if res.ok:
             ok_count += 1
-            print(f"  [OK] {format_result_summary(res)}")
-            if res.textures_dir:
-                print(f"  [TEX] 独立贴图目录: {res.textures_dir}")
-            if res.material_manifest:
-                print(f"  [MAT] 材质参数清单: {res.material_manifest}")
-            if res.unity_animator_script:
-                print(f"  [UNITY] 默认 Animator 脚本: {res.unity_animator_script}")
-            for w in res.warnings:
-                print(f"  [WARN] {w}")
+            if not args.json_output:
+                print(f"  [OK] {format_result_summary(res)}")
+                if res.textures_dir:
+                    print(f"  [TEX] 独立贴图目录: {res.textures_dir}")
+                if res.material_manifest:
+                    print(f"  [MAT] 材质参数清单: {res.material_manifest}")
+                if res.unity_animator_script:
+                    print(f"  [UNITY] 默认 Animator 脚本: {res.unity_animator_script}")
+                for w in res.warnings:
+                    print(f"  [WARN] {w}")
         else:
             fail_count += 1
-            print(f"  [FAIL] {res.error}", file=sys.stderr)
+            if not args.json_output:
+                print(f"  [FAIL] {res.error}", file=sys.stderr)
 
-    print(f"\n转换完成: 成功 {ok_count} / 失败 {fail_count} / 总计 {len(items)}")
+    if args.json_output:
+        _emit_json({
+            "ok": fail_count == 0,
+            "version": APP_VERSION,
+            "blender": {"version": info.version, "source": info.source, "path": str(info.path)},
+            "ok_count": ok_count,
+            "fail_count": fail_count,
+            "total": len(items),
+            "results": results_json,
+        })
+    else:
+        print(f"\n转换完成: 成功 {ok_count} / 失败 {fail_count} / 总计 {len(items)}")
     return 0 if fail_count == 0 else 1
 
 

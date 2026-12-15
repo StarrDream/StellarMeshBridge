@@ -1,4 +1,4 @@
-"""End-to-end verification test for StellarMeshBridge.exe (v1.6.1)."""
+"""End-to-end verification test for StellarMeshBridge.exe (v1.7.0)."""
 
 from __future__ import annotations
 
@@ -475,7 +475,7 @@ def main() -> int:
         print("\n=== 8. Testing stylized Three.js flame VFX (Morph Target + TRS + Emissive) ===")
         verify_stylized_flame_vfx(tmp_p)
 
-        print("\n=== 9. Testing CLI --version (1.6.1) and --print-prompt ===")
+        print("\n=== 9. Testing CLI --version (1.7.0) and --print-prompt ===")
         verify_cli_prompt_and_version()
 
         print("\n=== 10. Testing vertexColors + map coin texture & transparent emissive VFX ray ===")
@@ -981,7 +981,7 @@ def verify_stylized_flame_vfx(tmp_p: Path) -> None:
 def verify_cli_prompt_and_version() -> None:
     r_ver = subprocess.run([str(CONVERTER_EXE), "--version"], capture_output=True, text=True, errors="replace")
     print("CLI --version:", r_ver.stdout.strip())
-    assert r_ver.returncode == 0 and "1.6.1" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
+    assert r_ver.returncode == 0 and "1.7.0" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
 
     r_pr = subprocess.run([str(CONVERTER_EXE), "--print-prompt"], capture_output=True, text=True, errors="replace")
     assert (

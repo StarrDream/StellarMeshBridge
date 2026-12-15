@@ -30,6 +30,48 @@ python app.py
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
+### 方式三：安装 Unity 专属插件（UPM，支持 Unity 2022.3 LTS & Unity 6 全管线）
+
+在 Unity 中打开 **Window → Package Manager → `+` → Add package from git URL...**，输入：
+
+```text
+https://github.com/StarrDream/StellarMeshBridge.git?path=unity-package
+```
+
+安装后打开菜单 **Tools → StellarMeshBridge → Control Panel**：
+- **零 C# 脚本重编译**：插件内置常驻 `AssetPostprocessor` 直接解析 `*_materials.json`，导入 100 个模型 0 次 Domain Reload。
+- **全管线超越 glTFast 的材质还原（URP 14/17、HDRP 14/17、Built-in RP）**：
+  - 自动生成 HDRP 原生 `_MaskMap.png`（`R=Metallic / G=AO / A=Smoothness`），还原 HDRP Clearcoat（`_CoatMask`）与折射玻璃（`Transmission / IOR`）；
+  - 按当前管线按需生成共享 Shader（`SMB_*_LitVertexColor` 含 URP `DepthNormals` SSAO、`SMB_*_TransparentEmissiveVFX` 保色相软 HDR 压缩），零跨管线编译报错；
+  - 保留无限 HDR 自发光、完整 `KHR_texture_transform`、WebP 无损解码、双面与 VFX 阴影清理，并原地更新 `.controller` 与 `.prefab`（永不断 `.meta` GUID）。
+- **全局共享便携 Blender**：一键安装至 `%LOCALAPPDATA%\StellarMeshBridge\blender_runtime`，所有 Unity 项目共享同一份运行时。
+- **AI / MCP 实时桥接（`127.0.0.1:28461`）**：支持 AI 直接转模型进 `Assets/`、触发刷新重建并渲染 **4 视角 Unity 预览图**供 AI 视觉验收。
+
+### 方式四：接入 AI Agent（MCP Server + 结构化 JSON CLI）
+
+将零依赖 MCP Server（[mcp_server.py](file:///C:/GitProject/StellarMeshBridge/mcp_server.py)）添加到 Antigravity / Claude Code / Cursor / Codex 的 MCP 配置：
+
+```json
+{
+  "mcpServers": {
+    "stellarmeshbridge": {
+      "command": "python",
+      "args": ["C:\\GitProject\\StellarMeshBridge\\mcp_server.py"]
+    }
+  }
+}
+```
+
+也可直接调用结构化 `--json` CLI（详见 `skills/stellarmeshbridge/SKILL.md`）：
+
+```powershell
+# Unity UPM 插件模式 + 结构化 JSON 输出（零单模型 .cs 脚本）
+.\StellarMeshBridge.exe --cli --unity-plugin-mode --json -i .\model.glb -o D:\UnityProj\Assets\Art\Models
+
+# 一键安装全局共享便携版 Blender 4.5 LTS
+.\StellarMeshBridge.exe --install-blender --shared-blender --json
+```
+
 ---
 
 ## 核心特性
@@ -93,8 +135,22 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 ```text
 StellarMeshBridge/
+├── unity-package/                  # Unity 专属 UPM 插件（Unity 2022.3 LTS & Unity 6，URP / HDRP / Built-in）
+│   ├── package.json                # com.starrdream.stellarmeshbridge
+│   └── Editor/
+│       ├── SMBAssetBuilder.cs      # 零重编译常驻导入器（全管线 PBR / HDRP MaskMap / Clearcoat / Animator / Prefab）
+│       ├── SMBShaderTemplates.cs   # URP 14/17、HDRP 14/17、Built-in 按需生成 Shader 库
+│       ├── SMBEditorBridge.cs      # 本地 AI / MCP 实时控制桥接（127.0.0.1:28461）
+│       ├── SMBPreviewRenderer.cs   # Unity 4 视角 / 动画帧渲染预览图生成器（供 AI 视觉验收）
+│       ├── SMBConverterRunner.cs   # 异步后台转换与共享 Blender 安装调度器
+│       ├── SMBEditorWindow.cs      # Unity Editor 控制面板（Tools/StellarMeshBridge/Control Panel）
+│       ├── SMBMaterialManifest.cs  # 零依赖 *_materials.json 解析器
+│       └── SMBSettings.cs          # 插件配置与 Unity 2022/6 管线探测
 ├── prompts/
 │   └── threejs_modeling_prompt.md  # 独立外置 Three.js 生产级建模与 GLB 导出规范提示词（可独立更新，免重构建）
+├── skills/
+│   └── stellarmeshbridge/SKILL.md  # AI Agent 技能指引（MCP + CLI + Unity 闭环）
+├── mcp_server.py                   # 零依赖 Python stdio MCP Server（供 AI 直接调用）
 ├── app.py              # GUI + CLI 双模式主程序
 ├── blender_env.py      # Blender 环境探测、4.5 LTS 便携版断点续传下载/镜像回退/SHA-256 校验与离线解压
 ├── blender_worker.py   # 无头 Blender 核心转换脚本（支持版本兼容参数过滤）
