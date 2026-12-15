@@ -34,10 +34,11 @@ from converter import (
     convert_single_file,
     resolve_output_path,
 )
+from win_dnd import WinDropTarget
 
 APP_TITLE = "3D 模型高保真转换工具（GLB / GLTF → Unity / UE / Godot）"
 APP_REPO_NAME = "StellarMeshBridge"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_AUTHOR = "小梦"
 APP_CONTACT_QQ = "2649933509"
 
@@ -251,17 +252,20 @@ def run_gui(initial_paths: list[Path]) -> int:
 
             self.busy = False
             self.cancel_event = threading.Event()
+            self._drop_target: Optional[WinDropTarget] = None
 
             self._setup_style()
             self._build_ui()
             self._load_saved_prefs()
+            self._setup_drag_and_drop()
 
             if initial_paths:
-                self._add_paths(initial_paths)
+                self._add_paths(initial_paths, source="启动拖入")
 
             self._log(f"[关于] 3D 模型高保真转换工具 ({APP_REPO_NAME}) v{APP_VERSION} | 作者：{APP_AUTHOR} | QQ：{APP_CONTACT_QQ}", "INFO")
+            if self._drop_target and self._drop_target.enabled:
+                self._log("[交互] 已启用窗口拖拽：可直接将模型文件或文件夹拖入窗口添加到队列。", "INFO")
             self._refresh_blender_status()
-
         def _setup_style(self) -> None:
             style = ttk.Style()
             for theme in ("vista", "xpnative", "clam"):
@@ -334,11 +338,12 @@ def run_gui(initial_paths: list[Path]) -> int:
             self.env_prog_bar = ttk.Progressbar(env_frame, variable=self.env_prog_var, maximum=100.0)
             self.env_prog_bar.pack(fill="x", pady=(8, 0))
 
-            self.env_detail_var = tk.StringVar(value="提示：便携版会安装在当前工具目录的 blender_runtime 文件夹内，不修改系统注册表和 AppData。")
-            ttk.Label(env_frame, textvariable=self.env_detail_var, foreground="#555555").pack(anchor="w", pady=(4, 0))
-
             # --- 2. Input / Output Frame ---
-            io_frame = ttk.LabelFrame(outer, text="2. 待转换模型列表（支持 .glb / .gltf / .obj / .fbx）", padding=10)
+            io_frame = ttk.LabelFrame(
+                outer,
+                text="2. 待转换模型列表（可直接拖入文件/文件夹，或点击下方按钮选取）",
+                padding=10,
+            )
             io_frame.pack(fill="both", expand=False, pady=(0, 8))
 
             io_top = ttk.Frame(io_frame)
@@ -366,6 +371,13 @@ def run_gui(initial_paths: list[Path]) -> int:
             list_scroll = ttk.Scrollbar(list_container, orient="vertical", command=self.file_listbox.yview)
             self.file_listbox.configure(yscrollcommand=list_scroll.set)
             self.file_listbox.pack(side="left", fill="both", expand=True)
+            list_scroll.pack(side="right", fill="y")
+            self.file_listbox.bind("<Delete>", lambda _e: self._on_remove_selected())
+
+            self.drop_hint_var = tk.StringVar(
+                value="提示：支持 .glb / .gltf / .obj / .fbx，可将单个/多个文件或整个文件夹直接拖拽到此窗口中（按 Delete 键可移除选中项）。"
+            )
+            ttk.Label(io_frame, textvariable=self.drop_hint_var, foreground="#555555").pack(anchor="w", pady=(4, 0))
             list_scroll.pack(side="right", fill="y")
 
             out_row = ttk.Frame(io_frame)
@@ -640,10 +652,24 @@ def run_gui(initial_paths: list[Path]) -> int:
 
             threading.Thread(target=_worker, daemon=True).start()
 
-        def _add_paths(self, paths: list[Path]) -> None:
+        def _setup_drag_and_drop(self) -> None:
+            try:
+                self._drop_target = WinDropTarget(self.root, self._on_files_dropped)
+            except Exception as exc:
+                self._drop_target = None
+                self._log(f"[交互] 拖拽功能初始化失败（仍可使用按钮选取）: {exc}", "WARN")
+
+        def _on_files_dropped(self, paths: list[Path]) -> None:
+            if self.busy:
+                self._log("[拖拽] 当前正在执行任务，请等待完成或取消后再拖入文件。", "WARN")
+                return
+            self._add_paths(paths, source="拖拽")
+
+        def _add_paths(self, paths: list[Path], source: str = "队列") -> None:
             existing = {str(p).lower() for p, _ in self.input_items}
             new_items = collect_input_files(paths, recursive=True)
             added = 0
+            duplicates = 0
             for fpath, root_dir in new_items:
                 key = str(fpath).lower()
                 if key not in existing:
@@ -651,9 +677,18 @@ def run_gui(initial_paths: list[Path]) -> int:
                     self.input_items.append((fpath, root_dir))
                     self.file_listbox.insert("end", str(fpath))
                     added += 1
+                else:
+                    duplicates += 1
             self.file_count_var.set(f"已选 {len(self.input_items)} 个文件")
-            if added:
-                self._log(f"[队列] 已添加 {added} 个模型文件。", "INFO")
+
+            if added > 0:
+                extra = f"（跳过 {duplicates} 个重复项）" if duplicates else ""
+                self._log(f"[{source}] 已添加 {added} 个模型文件{extra}。", "OK" if source == "拖拽" else "INFO")
+            elif duplicates > 0:
+                self._log(f"[{source}] 检测到 {duplicates} 个模型文件，均已在待转换列表中。", "WARN")
+            else:
+                exts = " / ".join(sorted(SUPPORTED_INPUT_EXTS))
+                self._log(f"[{source}] 未发现受支持的模型文件（支持格式：{exts}）。", "WARN")
 
         def _on_add_files(self) -> None:
             files = filedialog.askopenfilenames(

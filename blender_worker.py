@@ -7,12 +7,13 @@ Author: 小梦 (QQ: 2649933509)
 """
 
 from __future__ import annotations
-
 import json
 import os
 import re
 import sys
+import tempfile
 import traceback
+from pathlib import Path
 from pathlib import Path
 
 import bpy
@@ -189,9 +190,53 @@ def extract_textures(tex_dir: Path) -> dict[str, str]:
     """Save all scene images as lossless PNGs and return {image.name: saved_filename}."""
     tex_dir.mkdir(parents=True, exist_ok=True)
     saved_map: dict[str, str] = {}
+def _save_image_as_png(img, out_file: Path) -> bool:
+    """Save a Blender image datablock to disk as a valid lossless PNG."""
+    # Fast path: if already packed as genuine PNG bytes, write bit-for-bit losslessly
+    if img.packed_file is not None:
+        raw = bytes(img.packed_file.data)
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            out_file.write_bytes(raw)
+            return out_file.is_file() and out_file.stat().st_size > 0
+
+    try:
+        img_copy = img.copy()
+        img_copy.filepath_raw = str(out_file)
+        img_copy.file_format = "PNG"
+        img_copy.save()
+        bpy.data.images.remove(img_copy)
+        if out_file.is_file() and out_file.stat().st_size > 0:
+            return True
+    except Exception:
+        pass
+
+    try:
+        scene = bpy.context.scene
+        prev_vt = scene.view_settings.view_transform
+        try:
+            scene.view_settings.view_transform = "Standard"
+            img.save_render(str(out_file), scene=scene)
+        finally:
+            scene.view_settings.view_transform = prev_vt
+        return out_file.is_file() and out_file.stat().st_size > 0
+    except Exception:
+        return False
+
+
+def prepare_images_for_export(tex_dir: Path) -> dict[str, str]:
+    """
+    Materialize every scene image to a unique PNG file on disk AND rebind each
+    Blender Image datablock's `filepath` to that PNG file.
+
+    This fixes Blender's FBX exporter bug where packed GLB images have an empty
+    `filepath` (""), causing all Texture/Video nodes to write a bare `<name>.fbm`
+    directory without filenames and collide in `embedded_set` (dropping textures).
+    """
+    tex_dir.mkdir(parents=True, exist_ok=True)
+    saved_map: dict[str, str] = {}
     used_names: set[str] = set()
 
-    for img in bpy.data.images:
+    for img in list(bpy.data.images):
         if img.name in ("Render Result", "Viewer Node"):
             continue
         if img.size[0] == 0 or img.size[1] == 0:
@@ -206,21 +251,81 @@ def extract_textures(tex_dir: Path) -> dict[str, str]:
         used_names.add(candidate.lower())
 
         out_file = tex_dir / candidate
-        try:
-            img_copy = img.copy()
-            img_copy.filepath_raw = str(out_file)
-            img_copy.file_format = "PNG"
-            img_copy.save()
-            bpy.data.images.remove(img_copy)
-            saved_map[img.name] = candidate
-        except Exception:
+        if not _save_image_as_png(img, out_file):
+            continue
+
+        saved_map[img.name] = candidate
+
+        # Preserve color space & alpha settings while rebinding to real disk PNG
+        orig_colorspace = getattr(img.colorspace_settings, "name", "sRGB")
+        orig_alpha_mode = getattr(img, "alpha_mode", "STRAIGHT")
+        if img.packed_file is not None:
             try:
-                img.save_render(str(out_file))
-                saved_map[img.name] = candidate
+                img.unpack(method="REMOVE")
             except Exception:
                 pass
+        img.filepath_raw = str(out_file)
+        img.filepath = str(out_file)
+        img.file_format = "PNG"
+        try:
+            img.reload()
+        except Exception:
+            pass
+        try:
+            img.colorspace_settings.name = orig_colorspace
+        except Exception:
+            pass
+        try:
+            img.alpha_mode = orig_alpha_mode
+        except Exception:
+            pass
 
     return saved_map
+
+
+def normalize_materials_for_legacy_export() -> None:
+    """
+    Adjust Principled BSDF graphs for Blender's FBX / OBJ `PrincipledBSDFWrapper`:
+    1. When Base Color is linked directly to an Image Texture, reset the unused
+       Base Color default_value from Blender's 0.8 gray to (1, 1, 1, 1) so Unity
+       does not multiply the Base Map by 0.8.
+    2. When glTF importer inserted a Multiply Mix node (baseColorTexture * baseColorFactor),
+       connect TEX_IMAGE directly to Base Color and move the constant tint factor
+       into Base Color's default_value so FBX preserves BOTH texture and tint.
+    """
+    for mat in bpy.data.materials:
+        if not (mat.use_nodes and mat.node_tree):
+            continue
+        bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if not bsdf:
+            continue
+
+        base_sock = bsdf.inputs.get("Base Color")
+        if base_sock and base_sock.is_linked:
+            link = base_sock.links[0]
+            src_node = link.from_node
+
+            if src_node.type == "TEX_IMAGE":
+                base_sock.default_value = (1.0, 1.0, 1.0, 1.0)
+            elif src_node.type == "MIX" and getattr(src_node, "data_type", "") == "RGBA" and getattr(src_node, "blend_type", "") == "MULTIPLY":
+                tex_socket = None
+                factor_rgba = None
+                for inp in src_node.inputs:
+                    if inp.type != "RGBA":
+                        continue
+                    if inp.is_linked and inp.links[0].from_node.type == "TEX_IMAGE":
+                        tex_socket = inp.links[0].from_socket
+                    elif not inp.is_linked:
+                        v = inp.default_value
+                        factor_rgba = (float(v[0]), float(v[1]), float(v[2]), float(v[3]) if len(v) > 3 else 1.0)
+                if tex_socket is not None:
+                    mat.node_tree.links.remove(link)
+                    mat.node_tree.links.new(tex_socket, base_sock)
+                    base_sock.default_value = factor_rgba if factor_rgba is not None else (1.0, 1.0, 1.0, 1.0)
+
+        alpha_sock = bsdf.inputs.get("Alpha")
+        if alpha_sock and alpha_sock.is_linked and float(alpha_sock.default_value) < 0.001:
+            alpha_sock.default_value = 1.0
 
 
 def _trace_image_nodes(socket, visited=None) -> list[str]:
@@ -341,13 +446,8 @@ def export_model(output_path: Path, cfg: dict, stats: dict) -> list[str]:
                 mod.keep_custom_normals = True
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
     if out_format == "fbx":
-        if embed_textures:
-            try:
-                bpy.ops.file.pack_all()
-            except Exception:
-                pass
+        normalize_materials_for_legacy_export()
 
         # Critical safeguard: Blender strips shape keys when use_mesh_modifiers=True
         use_mesh_modifiers = not (has_shape_keys and preserve_shape_keys)
@@ -355,8 +455,14 @@ def export_model(output_path: Path, cfg: dict, stats: dict) -> list[str]:
             use_mesh_modifiers = False
 
         do_bake_anim = bool(export_animations and (has_actions or has_armature))
-
-        # Engine-specific defaults
+        extract_tex = bool(cfg.get("extract_textures", False))
+        if embed_textures:
+            fbx_path_mode = "COPY"
+        elif extract_tex:
+            fbx_path_mode = "RELATIVE"
+        else:
+            fbx_path_mode = "COPY"
+        # Engine-specific defaults (Unity)
         apply_scale_options = "FBX_SCALE_ALL"
         axis_forward = "-Z"
         axis_up = "Y"
@@ -410,7 +516,7 @@ def export_model(output_path: Path, cfg: dict, stats: dict) -> list[str]:
             "bake_anim_force_startend_keying": True,
             "bake_anim_step": 1.0,
             "bake_anim_simplify_factor": simplify_anim,
-            "path_mode": "COPY" if embed_textures else "AUTO",
+            "path_mode": fbx_path_mode,
             "embed_textures": embed_textures,
             "colors_type": "SRGB",
             "axis_forward": axis_forward,
@@ -420,6 +526,7 @@ def export_model(output_path: Path, cfg: dict, stats: dict) -> list[str]:
         op(**kwargs)
 
     elif out_format == "obj":
+        normalize_materials_for_legacy_export()
         if hasattr(bpy.ops.wm, "obj_export"):
             op = bpy.ops.wm.obj_export
             kwargs = filter_operator_kwargs(
@@ -488,31 +595,44 @@ def main() -> int:
         report_path = Path(cfg["report_path"])
         input_path = Path(cfg["input"])
         output_path = Path(cfg["output"])
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
         bpy.ops.wm.read_factory_settings(use_empty=True)
         import_model(input_path)
 
         stats = inspect_scene()
 
+        extract_tex = bool(cfg.get("extract_textures", False))
         saved_tex_map: dict[str, str] = {}
         tex_dir_str = None
-        if cfg.get("extract_textures", False) and stats["image_count"] > 0:
-            tex_dir = output_path.parent / f"{output_path.stem}_textures"
-            saved_tex_map = extract_textures(tex_dir)
-            tex_dir_str = str(tex_dir)
+        tmp_tex_ctx = None
 
-        manifest, mat_warnings = inspect_materials_and_warnings(saved_tex_map)
-        manifest_path_str = None
-        if cfg.get("export_material_manifest", False):
-            manifest_path = output_path.parent / f"{output_path.stem}_materials.json"
-            manifest_path.write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            manifest_path_str = str(manifest_path)
+        try:
+            if stats["image_count"] > 0:
+                if extract_tex:
+                    tex_dir = output_path.parent / f"{output_path.stem}_textures"
+                    saved_tex_map = prepare_images_for_export(tex_dir)
+                    tex_dir_str = str(tex_dir)
+                else:
+                    # Still materialize unique PNG files in a temp dir so FBX/OBJ
+                    # write valid filenames and embed all textures without colliding.
+                    tmp_tex_ctx = tempfile.TemporaryDirectory(prefix="smb_tex_")
+                    saved_tex_map = prepare_images_for_export(Path(tmp_tex_ctx.name))
 
-        export_warnings = export_model(output_path, cfg, stats)
+            manifest, mat_warnings = inspect_materials_and_warnings(saved_tex_map)
+            manifest_path_str = None
+            if cfg.get("export_material_manifest", False):
+                manifest_path = output_path.parent / f"{output_path.stem}_materials.json"
+                manifest_path.write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                manifest_path_str = str(manifest_path)
 
+            export_warnings = export_model(output_path, cfg, stats)
+        finally:
+            if tmp_tex_ctx is not None:
+                tmp_tex_ctx.cleanup()
         if not output_path.exists():
             raise RuntimeError(f"Blender 执行完成，但未生成输出文件: {output_path}")
 

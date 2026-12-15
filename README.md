@@ -16,7 +16,7 @@
 
 1. 双击运行 `StellarMeshBridge.exe`（或直接将模型文件/文件夹拖到 `.exe` 图标上）。
 2. 若本机未安装 Blender，点击界面上方 **「一键下载安装 Blender 4.5 LTS（便携版）」**（或在无外网机器上点击 **「从本地 ZIP 离线安装」**）。
-3. 添加 `.glb` / `.gltf` / `.obj` / `.fbx` 文件或目录，选择目标引擎预设（默认 Unity），点击 **「开始批量转换」**。
+3. 将 `.glb` / `.gltf` / `.obj` / `.fbx` 文件或整个文件夹**直接拖拽到软件窗口中**（或点击「添加模型文件 / 添加文件夹」按钮选取），选择目标引擎预设（默认 Unity），点击 **「开始批量转换」**。
 
 ### 方式二：从源码运行 / 自行打包 EXE
 
@@ -47,7 +47,9 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
    - 自动识别含 **BlendShape / Morph Target (`Shape Keys`)** 的网格，导出时自动关闭 `use_mesh_modifiers` 防止形态键被静默剥离
    - `mesh_smooth_type = 'FACE'` + `use_tspace = True`：保留平滑组与切线空间
    - 可选**同时提取无损 PNG 贴图目录**及 **PBR 材质参数清单 (`materials.json`)**，便于进 Unity 后使用原生 `TextureImporter` 压缩（ASTC/BC7）与材质还原
-3. **完整性校验报告**
+   - **修复 GLB 转 FBX 多贴图路径与内嵌丢失**：导出前自动将内置打包贴图实体化为唯一无损 PNG 并重绑 `filepath`，彻底解决 Blender 导出 FBX 时所有贴图撞车成裸 `*.fbm` 目录、丢贴图以及进 Unity 发灰（`DiffuseColor=0.8`）和带染色系数丢贴图的问题
+   - **支持原生窗口拖拽**：基于 Windows 原生 `WM_DROPFILES`（零第三方依赖），可直接把单个/多个模型或整个目录拖入窗口，同时保留按钮选取与 `Delete` 快捷键移除
+   - 可选**同时提取无损 PNG 贴图目录**及 **PBR 材质参数清单 (`materials.json`)**，便于进 Unity 后使用原生 `TextureImporter` 压缩（ASTC/BC7）与材质还原
    - 每个文件转换后自动统计并输出：网格数、顶点数、三角面数、材质数、贴图数、骨骼数、BlendShape 数、动画列表与兼容性提示。
 
 ---
@@ -81,6 +83,7 @@ StellarMeshBridge/
 ├── blender_env.py      # Blender 环境探测、4.5 LTS 便携版下载/SHA-256 校验与离线解压
 ├── blender_worker.py   # 无头 Blender 核心转换脚本（支持版本兼容参数过滤）
 ├── converter.py        # 批量调度器与子进程控制
+├── win_dnd.py          # Windows 原生 WM_DROPFILES 窗口拖拽模块（零第三方依赖）
 ├── build.ps1           # 独立 venv + PyInstaller 单文件打包脚本
 ├── version_info.txt    # Windows EXE 版本与署名元数据
 ├── test_e2e.py         # 带骨骼/动画/BlendShape/贴图的端到端回归测试
