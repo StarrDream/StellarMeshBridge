@@ -38,7 +38,7 @@ from win_dnd import WinDropTarget
 
 APP_TITLE = "3D 模型高保真转换工具（GLB / GLTF → Unity / UE / Godot）"
 APP_REPO_NAME = "StellarMeshBridge"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 APP_AUTHOR = "小梦"
 APP_CONTACT_QQ = "2649933509"
 

@@ -2,6 +2,12 @@
 Native Windows Drag-and-Drop (WM_DROPFILES) support for Tkinter via ctypes.
 Zero third-party dependencies, x64-safe, Unicode/CJK path safe, UIPI-aware.
 
+IMPORTANT: Never call Tkinter/Tcl methods directly from inside a Win32 WndProc
+callback while `root.mainloop()` is running, as re-entering `_tkinter` while
+`Tcl_DoOneEvent` is on the call stack triggers a fatal `PyEval_RestoreThread`
+abort (`0xc0000409`). Dropped paths are queued into a `queue.Queue` inside
+`WndProc` and consumed safely on the Tk event loop via `root.after()` polling.
+
 Author: 小梦 (QQ: 2649933509)
 """
 
@@ -11,6 +17,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import queue
 from typing import Callable, Optional
 
 WM_DESTROY = 0x0002
@@ -108,13 +115,16 @@ class WinDropTarget:
     Keep a reference to this object for the lifetime of the window.
     """
 
-    def __init__(self, root, on_drop: Callable[[list[Path]], None]) -> None:
+    def __init__(self, root, on_drop: Callable[[list[Path]], None], poll_ms: int = 50) -> None:
         self._root = root
         self._on_drop = on_drop
+        self._poll_ms = max(20, int(poll_ms))
         self._hwnd: Optional[int] = None
         self._orig_wndproc: Optional[int] = None
         self._new_wndproc_ref = None
         self._enabled = False
+        self._poll_after_id = None
+        self._drop_queue: queue.SimpleQueue[list[Path]] = queue.SimpleQueue()
 
         if os.name != "nt":
             return
@@ -129,6 +139,28 @@ class WinDropTarget:
     @property
     def hwnd(self) -> Optional[int]:
         return self._hwnd
+
+    def _schedule_poll(self) -> None:
+        if not self._enabled:
+            return
+        try:
+            self._poll_after_id = self._root.after(self._poll_ms, self._poll_drop_queue)
+        except Exception:
+            self._poll_after_id = None
+
+    def _poll_drop_queue(self) -> None:
+        self._poll_after_id = None
+        while True:
+            try:
+                paths = self._drop_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self._on_drop(paths)
+            except Exception:
+                pass
+        if self._enabled:
+            self._schedule_poll()
 
     def _attach(self) -> None:
         self._root.update_idletasks()
@@ -154,13 +186,16 @@ class WinDropTarget:
                 paths: list[Path] = []
                 try:
                     paths = extract_dropped_paths(wparam)
+                except Exception:
+                    paths = []
                 finally:
-                    self._shell32.DragFinish(ctypes.c_void_p(wparam))
-                if paths:
                     try:
-                        self._root.after(0, lambda p=paths: self._on_drop(p))
+                        self._shell32.DragFinish(ctypes.c_void_p(wparam))
                     except Exception:
                         pass
+                if paths:
+                    # Pure Python queue push only; NEVER touch Tkinter inside WndProc
+                    self._drop_queue.put(paths)
                 return 0
 
             if msg == WM_DESTROY:
@@ -192,9 +227,11 @@ class WinDropTarget:
         if orig:
             self._orig_wndproc = int(orig)
             self._enabled = True
+            self._schedule_poll()
 
     def detach(self) -> None:
         if not self._hwnd or not self._orig_wndproc:
+            self._enabled = False
             return
         try:
             self._set_wnd_proc(self._hwnd, GWLP_WNDPROC, self._orig_wndproc)

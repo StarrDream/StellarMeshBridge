@@ -467,6 +467,8 @@ def main() -> int:
 def verify_win_dnd() -> None:
     import ctypes
     from ctypes import wintypes
+    import threading
+    import time
     import tkinter as tk
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -488,8 +490,8 @@ def verify_win_dnd() -> None:
     kernel32.GlobalLock.restype = ctypes.c_void_p
     kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
     kernel32.GlobalUnlock.restype = wintypes.BOOL
-    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
-    user32.SendMessageW.restype = ctypes.c_ssize_t
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.PostMessageW.restype = wintypes.BOOL
 
     def make_hdrop(paths: list[str]) -> int:
         joined = "\x00".join(paths) + "\x00\x00"
@@ -507,21 +509,38 @@ def verify_win_dnd() -> None:
 
     received: list[Path] = []
     root = tk.Tk()
+    root.geometry("320x200")
     root.withdraw()
-    dt = WinDropTarget(root, lambda ps: received.extend(ps))
+
+    expected_batch_1 = [r"D:\测试模型\角色_Hero.glb", r"D:\WorkContent\模型目录"]
+    expected_batch_2 = [r"C:\Users\Administrator\Downloads\western_cowboy.glb"]
+    expected_all = expected_batch_1 + expected_batch_2
+
+    def on_drop(ps: list[Path]) -> None:
+        received.extend(ps)
+        if len(received) >= len(expected_all):
+            root.after(100, root.destroy)
+
+    dt = WinDropTarget(root, on_drop, poll_ms=30)
     assert dt.enabled and dt.hwnd, "WinDropTarget failed to attach"
 
     ex_style = user32.GetWindowLongW(dt.hwnd, -20)
     assert ex_style & 0x10, "WS_EX_ACCEPTFILES not set on top-level HWND"
 
-    expected = [r"D:\测试模型\角色_Hero.glb", r"D:\WorkContent\模型目录"]
-    hdrop = make_hdrop(expected)
-    user32.SendMessageW(dt.hwnd, WM_DROPFILES, hdrop, 0)
-    root.update()
-    assert [str(p) for p in received] == expected, f"DnD mismatch: {received}"
-    root.destroy()
+    # Post real WM_DROPFILES while root.mainloop() is actively running (reproduces real Explorer drop)
+    def _post_drops() -> None:
+        time.sleep(0.25)
+        user32.PostMessageW(dt.hwnd, WM_DROPFILES, make_hdrop(expected_batch_1), 0)
+        time.sleep(0.15)
+        user32.PostMessageW(dt.hwnd, WM_DROPFILES, make_hdrop(expected_batch_2), 0)
+
+    threading.Thread(target=_post_drops, daemon=True).start()
+    root.after(4000, root.destroy)
+    root.mainloop()
+
+    assert [str(p) for p in received] == expected_all, f"DnD mismatch: {received}"
     assert not dt.enabled, "WinDropTarget did not detach cleanly on WM_DESTROY"
-    print(f"Win32 WM_DROPFILES verified (HWND={hex(dt.hwnd)}, paths={len(received)}, Unicode OK, clean WM_DESTROY detach OK)")
+    print(f"Win32 WM_DROPFILES inside mainloop() verified (HWND={hex(dt.hwnd)}, paths={len(received)}, Unicode OK, clean WM_DESTROY detach OK)")
 
 
 if __name__ == "__main__":
