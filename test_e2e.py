@@ -1,4 +1,4 @@
-"""End-to-end verification test for StellarMeshBridge.exe (v1.3.1)."""
+"""End-to-end verification test for StellarMeshBridge.exe (v1.3.2)."""
 
 from __future__ import annotations
 
@@ -474,7 +474,7 @@ def main() -> int:
         print("\n=== 8. Testing stylized Three.js flame VFX (Morph Target + TRS + Emissive) ===")
         verify_stylized_flame_vfx(tmp_p)
 
-        print("\n=== 9. Testing CLI --version (1.3.1) and --print-prompt ===")
+        print("\n=== 9. Testing CLI --version (1.3.2) and --print-prompt ===")
         verify_cli_prompt_and_version()
 
         print("\nALL E2E ASSERTIONS PASSED!")
@@ -974,12 +974,16 @@ def verify_stylized_flame_vfx(tmp_p: Path) -> None:
 def verify_cli_prompt_and_version() -> None:
     r_ver = subprocess.run([str(CONVERTER_EXE), "--version"], capture_output=True, text=True, errors="replace")
     print("CLI --version:", r_ver.stdout.strip())
-    assert r_ver.returncode == 0 and "1.3.1" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
+    assert r_ver.returncode == 0 and "1.3.2" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
 
     r_pr = subprocess.run([str(CONVERTER_EXE), "--print-prompt"], capture_output=True, text=True, errors="replace")
-    assert r_pr.returncode == 0 and "GLTFExporter" in r_pr.stdout and "morphTargetInfluences" in r_pr.stdout, (
-        f"Unexpected --print-prompt output (code={r_pr.returncode}, len={len(r_pr.stdout)})"
-    )
+    assert (
+        r_pr.returncode == 0
+        and "GLTFExporter" in r_pr.stdout
+        and "morphTargetInfluences" in r_pr.stdout
+        and "Anti-Clipping" in r_pr.stdout
+        and "Z-Fighting" in r_pr.stdout
+    ), f"Unexpected --print-prompt output (code={r_pr.returncode}, len={len(r_pr.stdout)})"
     print(f"CLI --print-prompt verified ({len(r_pr.stdout)} chars)")
 
 
