@@ -39,7 +39,7 @@ from win_dnd import WinDropTarget
 
 APP_TITLE = "3D 模型高保真转换工具（GLB / GLTF → Unity / UE / Godot）"
 APP_REPO_NAME = "StellarMeshBridge"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_AUTHOR = "小梦"
 APP_CONTACT_QQ = "2649933509"
 
@@ -146,6 +146,8 @@ def run_cli(argv: list[str]) -> int:
     parser.add_argument("--add-leaf-bones", action="store_true", help="添加末端叶骨骼")
     parser.add_argument("--triangulate", action="store_true", help="导出三角化网格（不含形态键的网格）")
     parser.add_argument("--scale", type=float, default=1.0, help="全局缩放系数 (默认 1.0)")
+    parser.add_argument("--unity-animator", action="store_true", help="为 Unity FBX 生成默认 Animator + 预制体自动构建脚本 (Editor/*.cs)")
+    parser.add_argument("--no-subfolder", action="store_true", help="目录输出时不按模型名创建独立子文件夹")
 
     args = parser.parse_args(argv)
 
@@ -201,6 +203,8 @@ def run_cli(argv: list[str]) -> int:
         preserve_shape_keys=True,
         triangulate=args.triangulate,
         global_scale=args.scale,
+        wrap_in_folder=not args.no_subfolder,
+        generate_unity_animator=args.unity_animator,
     )
 
     single_explicit_out: Optional[Path] = None
@@ -216,7 +220,17 @@ def run_cli(argv: list[str]) -> int:
     fail_count = 0
 
     for idx, (src, base_root) in enumerate(items, start=1):
-        dst = single_explicit_out if single_explicit_out else resolve_output_path(src, base_root, out_dir, options.output_format)
+        dst = (
+            single_explicit_out
+            if single_explicit_out
+            else resolve_output_path(
+                src,
+                base_root,
+                out_dir,
+                options.output_format,
+                wrap_in_folder=options.wrap_in_folder,
+            )
+        )
         print(f"[{idx}/{len(items)}] 转换中: {src.name} -> {dst}", flush=True)
         res = convert_single_file(info.path, src, dst, options)
         if res.ok:
@@ -226,6 +240,8 @@ def run_cli(argv: list[str]) -> int:
                 print(f"  [TEX] 独立贴图目录: {res.textures_dir}")
             if res.material_manifest:
                 print(f"  [MAT] 材质参数清单: {res.material_manifest}")
+            if res.unity_animator_script:
+                print(f"  [UNITY] 默认 Animator 脚本: {res.unity_animator_script}")
             for w in res.warnings:
                 print(f"  [WARN] {w}")
         else:
@@ -249,8 +265,8 @@ def run_gui(initial_paths: list[Path]) -> int:
         def __init__(self, root: tk.Tk):
             self.root = root
             self.root.title(f"{APP_TITLE}  v{APP_VERSION}  -  作者：{APP_AUTHOR}")
-            self.root.geometry("960x780")
-            self.root.minsize(820, 680)
+            self.root.geometry("980x760")
+            self.root.minsize(860, 650)
             self.cfg = load_config()
             self.blender_info: Optional[BlenderInfo] = None
             self.input_items: list[tuple[Path, Path]] = []
@@ -342,21 +358,22 @@ def run_gui(initial_paths: list[Path]) -> int:
 
             self.env_prog_var = tk.DoubleVar(value=0.0)
             self.env_prog_bar = ttk.Progressbar(env_frame, variable=self.env_prog_var, maximum=100.0)
-            self.env_prog_bar.pack(fill="x", pady=(8, 0))
+            self.env_prog_bar.pack(fill="x", pady=(6, 0))
 
             self.env_detail_var = tk.StringVar(value="")
-            ttk.Label(env_frame, textvariable=self.env_detail_var, foreground="#555555").pack(anchor="w", pady=(4, 0))
+            self.env_detail_label = ttk.Label(env_frame, textvariable=self.env_detail_var, foreground="#555555")
+            self.env_detail_label.pack(anchor="w", pady=(2, 0))
 
             # --- 2. Input / Output Frame ---
             io_frame = ttk.LabelFrame(
                 outer,
                 text="2. 待转换模型列表（可直接拖入文件/文件夹，或点击下方按钮选取）",
-                padding=10,
+                padding=8,
             )
-            io_frame.pack(fill="both", expand=False, pady=(0, 8))
+            io_frame.pack(fill="both", expand=False, pady=(0, 6))
 
             io_top = ttk.Frame(io_frame)
-            io_top.pack(fill="x", pady=(0, 6))
+            io_top.pack(fill="x", pady=(0, 5))
 
             self.btn_add_files = ttk.Button(io_top, text="添加模型文件...", command=self._on_add_files)
             self.btn_add_files.pack(side="left")
@@ -376,7 +393,7 @@ def run_gui(initial_paths: list[Path]) -> int:
             list_container = ttk.Frame(io_frame)
             list_container.pack(fill="both", expand=True)
 
-            self.file_listbox = tk.Listbox(list_container, height=5, selectmode=tk.EXTENDED)
+            self.file_listbox = tk.Listbox(list_container, height=4, selectmode=tk.EXTENDED)
             list_scroll = ttk.Scrollbar(list_container, orient="vertical", command=self.file_listbox.yview)
             self.file_listbox.configure(yscrollcommand=list_scroll.set)
             self.file_listbox.pack(side="left", fill="both", expand=True)
@@ -403,11 +420,11 @@ def run_gui(initial_paths: list[Path]) -> int:
             self.btn_reset_out.pack(side="left", padx=(6, 0))
 
             # --- 3. Conversion Options Frame ---
-            opt_frame = ttk.LabelFrame(outer, text="3. 转换参数与高保真选项", padding=10)
-            opt_frame.pack(fill="x", pady=(0, 8))
+            opt_frame = ttk.LabelFrame(outer, text="3. 转换参数与高保真选项", padding=8)
+            opt_frame.pack(fill="x", pady=(0, 6))
 
             row1 = ttk.Frame(opt_frame)
-            row1.pack(fill="x", pady=(0, 6))
+            row1.pack(fill="x", pady=(0, 5))
 
             ttk.Label(row1, text="目标引擎预设：").pack(side="left")
             self.preset_combo = ttk.Combobox(
@@ -418,6 +435,7 @@ def run_gui(initial_paths: list[Path]) -> int:
             )
             self.preset_combo.current(0)
             self.preset_combo.pack(side="left", padx=(4, 16))
+            self.preset_combo.bind("<<ComboboxSelected>>", lambda _e: self._sync_option_states())
 
             ttk.Label(row1, text="输出格式：").pack(side="left")
             self.format_combo = ttk.Combobox(
@@ -428,6 +446,7 @@ def run_gui(initial_paths: list[Path]) -> int:
             )
             self.format_combo.current(0)
             self.format_combo.pack(side="left", padx=(4, 0))
+            self.format_combo.bind("<<ComboboxSelected>>", lambda _e: self._sync_option_states())
 
             row2 = ttk.Frame(opt_frame)
             row2.pack(fill="x", pady=(2, 2))
@@ -438,12 +457,12 @@ def run_gui(initial_paths: list[Path]) -> int:
             self.var_keep_shapekeys = tk.BooleanVar(value=True)
 
             ttk.Checkbutton(row2, text="内嵌贴图 (Embed Textures)", variable=self.var_embed_tex).pack(side="left", padx=(0, 14))
-            ttk.Checkbutton(row2, text="导出全部骨骼动画", variable=self.var_export_anim).pack(side="left", padx=(0, 14))
+            ttk.Checkbutton(row2, text="导出全部动画（骨骼/多节点）", variable=self.var_export_anim).pack(side="left", padx=(0, 14))
             ttk.Checkbutton(row2, text="零抽帧无损烘焙 (Simplify=0)", variable=self.var_zero_simplify).pack(side="left", padx=(0, 14))
             ttk.Checkbutton(row2, text="保护 BlendShape / Morph", variable=self.var_keep_shapekeys).pack(side="left")
 
             row3 = ttk.Frame(opt_frame)
-            row3.pack(fill="x", pady=(2, 0))
+            row3.pack(fill="x", pady=(2, 2))
 
             self.var_extract_tex = tk.BooleanVar(value=True)
             self.var_mat_manifest = tk.BooleanVar(value=True)
@@ -455,9 +474,29 @@ def run_gui(initial_paths: list[Path]) -> int:
             ttk.Checkbutton(row3, text="添加末端叶骨骼", variable=self.var_leaf_bones).pack(side="left", padx=(0, 14))
             ttk.Checkbutton(row3, text="三角化静态网格", variable=self.var_triangulate).pack(side="left")
 
-            # --- 4. Action + Log Frame ---
+            row4 = ttk.Frame(opt_frame)
+            row4.pack(fill="x", pady=(2, 0))
+
+            self.var_wrap_folder = tk.BooleanVar(value=True)
+            self.var_unity_animator = tk.BooleanVar(value=True)
+
+            ttk.Checkbutton(
+                row4,
+                text="按模型名创建独立文件夹收纳（推荐，整洁不散乱）",
+                variable=self.var_wrap_folder,
+            ).pack(side="left", padx=(0, 18))
+
+            self.chk_unity_animator = ttk.Checkbutton(
+                row4,
+                text="Unity 专属：自动生成默认 Animator + 预制体脚本（附带全部动画）",
+                variable=self.var_unity_animator,
+            )
+            self.chk_unity_animator.pack(side="left")
+            self._sync_option_states()
+
+            # --- 4. Action + AI Prompt Bar + Log Frame ---
             act_frame = ttk.Frame(outer)
-            act_frame.pack(fill="x", pady=(0, 6))
+            act_frame.pack(fill="x", pady=(0, 5))
 
             self.btn_start = ttk.Button(
                 act_frame,
@@ -473,28 +512,60 @@ def run_gui(initial_paths: list[Path]) -> int:
                 command=self._on_cancel,
                 state="disabled",
             )
-            self.btn_cancel.pack(side="left", padx=(8, 0))
+            self.btn_cancel.pack(side="left", padx=(6, 0))
 
             self.btn_open_out = ttk.Button(
                 act_frame,
                 text="打开输出目录",
                 command=self._on_open_output_dir,
             )
-            self.btn_open_out.pack(side="left", padx=(8, 0))
+            self.btn_open_out.pack(side="left", padx=(6, 0))
+
+            ttk.Separator(act_frame, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
+
+            self.btn_copy_prompt = ttk.Button(
+                act_frame,
+                text="复制 Three.js 建模规范提示词",
+                command=self._on_copy_prompt,
+                style="Accent.TButton",
+            )
+            self.btn_copy_prompt.pack(side="left")
+
+            self.btn_preview_prompt = ttk.Button(
+                act_frame,
+                text="查看规范",
+                command=self._on_preview_prompt,
+            )
+            self.btn_preview_prompt.pack(side="left", padx=(6, 0))
 
             self.conv_status_var = tk.StringVar(value="就绪")
             ttk.Label(act_frame, textvariable=self.conv_status_var, foreground="#333333").pack(side="right")
 
             self.conv_prog_var = tk.DoubleVar(value=0.0)
             self.conv_prog_bar = ttk.Progressbar(outer, variable=self.conv_prog_var, maximum=100.0)
-            self.conv_prog_bar.pack(fill="x", pady=(0, 6))
+            self.conv_prog_bar.pack(fill="x", pady=(0, 5))
+
+            # Pack footer with side="bottom" BEFORE expand=True log_frame so it NEVER clips off-screen
+            footer = ttk.Frame(outer)
+            footer.pack(side="bottom", fill="x", pady=(6, 0))
+            ttk.Label(
+                footer,
+                text=f"作者：{APP_AUTHOR}   |   QQ：{APP_CONTACT_QQ}   |   v{APP_VERSION}",
+                foreground="#555555",
+            ).pack(side="left")
+            ttk.Button(
+                footer,
+                text="复制 QQ",
+                command=self._on_copy_qq,
+                width=10,
+            ).pack(side="right")
 
             log_frame = ttk.LabelFrame(outer, text="执行日志与完整性校验报告", padding=6)
             log_frame.pack(fill="both", expand=True)
 
             self.log_text = scrolledtext.ScrolledText(
                 log_frame,
-                height=10,
+                height=7,
                 wrap="word",
                 state="disabled",
                 font=("Consolas", 9),
@@ -508,33 +579,11 @@ def run_gui(initial_paths: list[Path]) -> int:
             self.log_text.tag_configure("WARN", foreground="#f2c94c")
             self.log_text.tag_configure("ERR", foreground="#ff6b6b")
 
-            # --- Footer / Author Info & Three.js Prompt Copy ---
-            footer = ttk.Frame(outer)
-            footer.pack(fill="x", pady=(6, 0))
-            ttk.Label(
-                footer,
-                text=f"作者：{APP_AUTHOR}   |   QQ：{APP_CONTACT_QQ}   |   v{APP_VERSION}",
-                foreground="#555555",
-            ).pack(side="left")
-            ttk.Button(
-                footer,
-                text="复制 QQ",
-                command=self._on_copy_qq,
-                width=10,
-            ).pack(side="right")
-            ttk.Button(
-                footer,
-                text="查看规范",
-                command=self._on_preview_prompt,
-                width=10,
-            ).pack(side="right", padx=(0, 6))
-            self.btn_copy_prompt = ttk.Button(
-                footer,
-                text="复制 Three.js 规范提示词",
-                command=self._on_copy_prompt,
-                style="Accent.TButton",
-            )
-            self.btn_copy_prompt.pack(side="right", padx=(0, 6))
+        def _sync_option_states(self) -> None:
+            preset_key = PRESET_LABELS[self.preset_combo.current()][0]
+            fmt_key = FORMAT_LABELS[self.format_combo.current()][0]
+            is_unity_fbx = (preset_key == "unity" and fmt_key == "fbx")
+            self.chk_unity_animator.configure(state="normal" if is_unity_fbx else "disabled")
 
         def _on_copy_prompt(self) -> None:
             try:
@@ -546,7 +595,7 @@ def run_gui(initial_paths: list[Path]) -> int:
                     "OK",
                 )
                 self.btn_copy_prompt.configure(text="已复制规范 ✓")
-                self.root.after(2000, lambda: self.btn_copy_prompt.configure(text="复制 Three.js 规范提示词"))
+                self.root.after(2000, lambda: self.btn_copy_prompt.configure(text="复制 Three.js 建模规范提示词"))
             except Exception as exc:
                 self._log(f"[规范] 复制失败：{exc}", "WARN")
 
@@ -835,6 +884,8 @@ def run_gui(initial_paths: list[Path]) -> int:
                 preserve_shape_keys=self.var_keep_shapekeys.get(),
                 triangulate=self.var_triangulate.get(),
                 global_scale=1.0,
+                wrap_in_folder=self.var_wrap_folder.get(),
+                generate_unity_animator=(preset_key == "unity" and fmt_key == "fbx" and self.var_unity_animator.get()),
             )
 
         def _on_start_convert(self) -> None:
@@ -878,7 +929,13 @@ def run_gui(initial_paths: list[Path]) -> int:
                 for idx, (src, base_root) in enumerate(tasks, start=1):
                     if self.cancel_event.is_set():
                         break
-                    dst = resolve_output_path(src, base_root, out_dir, options.output_format)
+                    dst = resolve_output_path(
+                        src,
+                        base_root,
+                        out_dir,
+                        options.output_format,
+                        wrap_in_folder=options.wrap_in_folder,
+                    )
                     self.last_output_dir = dst.parent
                     self.root.after(0, lambda i=idx, t=total, name=src.name: self.conv_status_var.set(f"转换中 ({i}/{t}): {name}"))
                     self._log(f"[{idx}/{total}] 转换: {src.name} -> {dst}", "INFO")
@@ -897,6 +954,11 @@ def run_gui(initial_paths: list[Path]) -> int:
                             self._log(f"  [贴图] 已提取无损 PNG 至: {res.textures_dir}", "INFO")
                         if res.material_manifest:
                             self._log(f"  [材质] 已生成 PBR 清单: {res.material_manifest}", "INFO")
+                        if res.unity_animator_script:
+                            self._log(
+                                f"  [Unity] 已生成默认 Animator + 预制体脚本（整目录拖入 Unity Assets 即可自动创建）: {res.unity_animator_script}",
+                                "OK",
+                            )
                         for w in res.warnings:
                             self._log(f"  [提示] {w}", "WARN")
                     else:

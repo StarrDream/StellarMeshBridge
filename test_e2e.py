@@ -1,4 +1,4 @@
-"""End-to-end verification test for StellarMeshBridge.exe (v1.2.0)."""
+"""End-to-end verification test for StellarMeshBridge.exe (v1.3.0)."""
 
 from __future__ import annotations
 
@@ -474,7 +474,7 @@ def main() -> int:
         print("\n=== 8. Testing stylized Three.js flame VFX (Morph Target + TRS + Emissive) ===")
         verify_stylized_flame_vfx(tmp_p)
 
-        print("\n=== 9. Testing CLI --version (1.2.0) and --print-prompt ===")
+        print("\n=== 9. Testing CLI --version (1.3.0) and --print-prompt ===")
         verify_cli_prompt_and_version()
 
         print("\nALL E2E ASSERTIONS PASSED!")
@@ -745,18 +745,17 @@ def sample_glb(clip_name, frames):
     res = {}
     for f in frames:
         bpy.context.scene.frame_set(f, subframe=0.0)
-        res[f] = {
-            nm: (
-                list(bpy.data.objects[nm].matrix_world.to_translation()),
-                list(bpy.data.objects[nm].matrix_world.to_quaternion()),
-            )
-            for nm in check_nodes
-        }
+        frame_data = {}
+        for nm in check_nodes:
+            ob = bpy.data.objects[nm]
+            pts = [list(ob.matrix_world @ v.co) for v in ob.data.vertices] if ob.type == "MESH" else []
+            frame_data[nm] = (list(ob.matrix_world.to_translation()), pts)
+        res[f] = frame_data
     return res
 
 gt = {c: sample_glb(c, fs) for c, fs in clip_frames.items()}
 
-# 3. Re-import FBX and compare world-space transforms across ALL 3 clips
+# 3. Re-import FBX and compare world-space node origins & mesh vertex positions across ALL 3 clips
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.context.scene.render.fps = 30
 bpy.ops.import_scene.fbx(filepath=str(fbx_path), use_anim=True)
@@ -777,20 +776,20 @@ for clip_name, frames in clip_frames.items():
             if f0 is None:
                 f0 = match.frame_range[0]
     max_pos = 0.0
-    max_ang = 0.0
+    max_vert = 0.0
     for f in frames:
         bpy.context.scene.frame_set(int(f0 + f), subframe=0.0)
         for nm in check_nodes:
-            gt_p, gt_q = gt[clip_name][f][nm]
+            gt_p, gt_pts = gt[clip_name][f][nm]
             ob = bpy.data.objects[nm]
             p = ob.matrix_world.to_translation()
-            q = ob.matrix_world.to_quaternion()
             perr = (p - Vector(gt_p)).length
-            dot = min(1.0, abs(q.w * gt_q[0] + q.x * gt_q[1] + q.y * gt_q[2] + q.z * gt_q[3]))
-            aerr = math.degrees(2.0 * math.acos(dot))
             max_pos = max(max_pos, perr)
-            max_ang = max(max_ang, aerr)
-    errors[clip_name] = {"max_pos_err": round(max_pos, 6), "max_ang_err": round(max_ang, 4)}
+            if ob.type == "MESH" and gt_pts:
+                for v, gvp in zip(ob.data.vertices, gt_pts):
+                    verr = ((ob.matrix_world @ v.co) - Vector(gvp)).length
+                    max_vert = max(max_vert, verr)
+    errors[clip_name] = {"max_pos_err": round(max_pos, 6), "max_vert_err": round(max_vert, 6)}
 
 out_json.write_text(json.dumps({"stacks": stacks, "model_rest": model_rest, "errors": errors}, indent=2), encoding="utf-8")
 """
@@ -798,7 +797,10 @@ out_json.write_text(json.dumps({"stacks": stacks, "model_rest": model_rest, "err
 
 def verify_multinode_threejs_animations(tmp_p: Path) -> None:
     chest_glb = tmp_p / "dark_treasure_chest.glb"
-    chest_fbx = tmp_p / "out_chest" / "dark_treasure_chest.fbx"
+    chest_out_root = tmp_p / "out_chest"
+    # Default per-model subfolder wrapping places output under out_chest/dark_treasure_chest/
+    chest_fbx = chest_out_root / "dark_treasure_chest" / "dark_treasure_chest.fbx"
+    unity_script = chest_out_root / "dark_treasure_chest" / "Editor" / "dark_treasure_chest_AutoAnimator.cs"
     verify_script = tmp_p / "verify_chest.py"
     report_json = tmp_p / "chest_verify.json"
 
@@ -806,13 +808,30 @@ def verify_multinode_threejs_animations(tmp_p: Path) -> None:
     verify_script.write_text(VERIFY_CHEST_CODE, encoding="utf-8")
 
     r_conv = subprocess.run(
-        [str(CONVERTER_EXE), "--cli", "--blender", str(BLENDER_EXE), "-i", str(chest_glb), "-o", str(chest_fbx), "--preset", "unity"],
+        [
+            str(CONVERTER_EXE),
+            "--cli",
+            "--blender",
+            str(BLENDER_EXE),
+            "-i",
+            str(chest_glb),
+            "-o",
+            str(chest_out_root),
+            "--preset",
+            "unity",
+            "--unity-animator",
+        ],
         capture_output=True,
         text=True,
         errors="replace",
     )
     print(r_conv.stdout)
-    assert r_conv.returncode == 0 and chest_fbx.exists(), f"Chest FBX conversion failed: {r_conv.stderr}"
+    assert r_conv.returncode == 0 and chest_fbx.exists(), f"Chest FBX conversion or subfolder packaging failed: {r_conv.stderr}"
+    assert unity_script.exists(), f"Unity Auto-Animator Editor script missing: {unity_script}"
+    cs_text = unity_script.read_text(encoding="utf-8")
+    assert "#if UNITY_EDITOR" in cs_text and "AnimatorController.CreateAnimatorControllerAtPath" in cs_text and "dark_treasure_chest.fbx" in cs_text, (
+        "Generated Unity Auto-Animator C# script missing expected constructs"
+    )
 
     r_ver = subprocess.run(
         [str(BLENDER_EXE), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(verify_script), "--", str(chest_glb), str(chest_fbx), str(report_json)],
@@ -825,21 +844,32 @@ def verify_multinode_threejs_animations(tmp_p: Path) -> None:
 
     data = json.loads(report_json.read_text(encoding="utf-8"))
     print("Chest FBX AnimationStacks:", data["stacks"])
+    print("Chest Native Y-Up Root Rest:", data["model_rest"].get("DarkTreasureChest"))
+    print("Chest LidPivot Rest:", data["model_rest"].get("LidPivot"))
+    print("Chest RelicPivot Rest:", data["model_rest"].get("RelicPivot"))
     print("Chest World-Space Errors:", json.dumps(data["errors"], ensure_ascii=False))
     assert data["stacks"] == ["Close", "Idle_Open", "Open"], (
         f"Expected exactly 3 unified AnimationStacks ['Close', 'Idle_Open', 'Open'], got {data['stacks']}"
     )
-    # Verify exact closed rest pose even though Close was Clip #0
+    # Verify native Y-Up export: root DarkTreasureChest has ZERO -90 X rotation!
+    root_rot = data["model_rest"]["DarkTreasureChest"].get("Lcl Rotation", [0.0, 0.0, 0.0])
+    assert max(abs(x) for x in root_rot) < 1e-2, f"Root DarkTreasureChest should have zero rotation (native Y-Up), got {root_rot}"
+
+    # Verify exact closed rest pose in native Y-Up (LidPivot=[0, 0.48, -0.36], RelicPivot=[0, 0.37, 0.02])
+    lid_rest_t = data["model_rest"]["LidPivot"].get("Lcl Translation")
+    assert lid_rest_t is not None and abs(lid_rest_t[1] - 0.48) < 1e-3 and abs(lid_rest_t[2] - (-0.36)) < 1e-3, (
+        f"LidPivot rest translation should be native Y-Up [0, 0.48, -0.36], got {lid_rest_t}"
+    )
     relic_rest_t = data["model_rest"]["RelicPivot"].get("Lcl Translation")
-    assert relic_rest_t is not None and abs(relic_rest_t[2] - 0.37) < 1e-3, (
-        f"RelicPivot rest pose drifted from 0.37: {relic_rest_t}"
+    assert relic_rest_t is not None and abs(relic_rest_t[1] - 0.37) < 1e-3 and abs(relic_rest_t[2] - 0.02) < 1e-3, (
+        f"RelicPivot rest translation should be native Y-Up [0, 0.37, 0.02], got {relic_rest_t}"
     )
     lid_rest_r = data["model_rest"]["LidPivot"].get("Lcl Rotation", [0.0, 0.0, 0.0])
     assert max(abs(x) for x in lid_rest_r) < 1e-2, f"LidPivot rest rotation should be closed (0,0,0), got {lid_rest_r}"
 
     for clip_name, err in data["errors"].items():
-        assert err["max_pos_err"] < 1e-3, f"{clip_name} position error too large: {err}"
-        assert err["max_ang_err"] < 0.2, f"{clip_name} angular error too large: {err}"
+        assert err["max_pos_err"] < 1e-3, f"{clip_name} node position error too large: {err}"
+        assert err["max_vert_err"] < 1e-3, f"{clip_name} world vertex error too large: {err}"
 
 
 GEN_AND_CHECK_FLAME_CODE = r"""
@@ -938,7 +968,7 @@ def verify_stylized_flame_vfx(tmp_p: Path) -> None:
 def verify_cli_prompt_and_version() -> None:
     r_ver = subprocess.run([str(CONVERTER_EXE), "--version"], capture_output=True, text=True, errors="replace")
     print("CLI --version:", r_ver.stdout.strip())
-    assert r_ver.returncode == 0 and "1.2.0" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
+    assert r_ver.returncode == 0 and "1.3.0" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
 
     r_pr = subprocess.run([str(CONVERTER_EXE), "--print-prompt"], capture_output=True, text=True, errors="replace")
     assert r_pr.returncode == 0 and "GLTFExporter" in r_pr.stdout and "morphTargetInfluences" in r_pr.stdout, (

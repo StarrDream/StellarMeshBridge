@@ -674,15 +674,20 @@ def _compute_bake_frame_end(f_start: float, f_end: float) -> float:
     return f_end
 
 
-def _run_fbx_export_unified(op, kwargs: dict, anim_ctx: dict) -> bool:
+def _run_fbx_export_unified(op, kwargs: dict, anim_ctx: dict, native_yup: bool = False) -> bool:
     """
-    Export FBX while ensuring multi-node, multi-clip, Armature, and ShapeKey
-    animations are baked as unified AnimationStacks (one stack per logical clip
-    such as `Open`, `Close`, `Idle_Open`) rather than Blender's default
-    per-object fragmentation (`LatchPivot|Open`, `LidPivot|Open`, ...).
-    Returns True if unified animation baking was used.
+    Export FBX while:
+    1. When `native_yup=True` (non-Armature models), applying an exact similarity
+       transform R = Rx(-90 deg) to meshes + ObjectWrapper.fbx_object_matrix with
+       `use_space_transform=False` so the exported FBX is pure native Y-Up
+       (Root Lcl Rotation = [0, 0, 0], zero -90 X hack needed in Unity Scene or
+       Animation Preview!).
+    2. Ensuring multi-node, multi-clip, Armature, and ShapeKey animations are baked
+       as unified AnimationStacks (one stack per logical clip such as `Open`, `Close`,
+       `Idle_Open`) rather than Blender's default per-object fragmentation.
     """
-    if not kwargs.get("bake_anim") or len(bpy.data.actions) == 0:
+    need_unified_anim = bool(kwargs.get("bake_anim") and len(bpy.data.actions) > 0)
+    if not need_unified_anim and not native_yup:
         op(**kwargs)
         return False
 
@@ -692,16 +697,38 @@ def _run_fbx_export_unified(op, kwargs: dict, anim_ctx: dict) -> bool:
         op(**kwargs)
         return False
 
-    if not (hasattr(export_fbx_bin, "fbx_animations") and hasattr(export_fbx_bin, "fbx_animations_do")):
+    can_hook_anim = hasattr(export_fbx_bin, "fbx_animations") and hasattr(export_fbx_bin, "fbx_animations_do")
+    can_hook_yup = (
+        native_yup
+        and hasattr(export_fbx_bin, "ObjectWrapper")
+        and hasattr(export_fbx_bin.ObjectWrapper, "fbx_object_matrix")
+    )
+
+    if not (can_hook_anim and need_unified_anim) and not can_hook_yup:
         op(**kwargs)
         return False
 
     orig_fbx_animations = export_fbx_bin.fbx_animations
+    orig_fbx_object_matrix = export_fbx_bin.ObjectWrapper.fbx_object_matrix if can_hook_yup else None
+
     anim_objects = anim_ctx["anim_objects"]
     anim_shape_keys = anim_ctx["anim_shape_keys"]
     obj_slot_map = anim_ctx["obj_slot_map"]
     key_slot_map = anim_ctx["key_slot_map"]
     legacy_nla_clips = anim_ctx["legacy_nla_clips"]
+
+    rot_yup = Matrix.Rotation(math.radians(-90.0), 4, "X")
+    rot_yup_inv = rot_yup.inverted()
+
+    def yup_fbx_object_matrix(self, scene_data, rest=False, local_space=False, global_space=False):
+        m = orig_fbx_object_matrix(
+            self,
+            scene_data,
+            rest=rest,
+            local_space=local_space,
+            global_space=global_space,
+        )
+        return rot_yup @ m @ rot_yup_inv
 
     def unified_fbx_animations(scene_data):
         scene = scene_data.scene
@@ -854,11 +881,35 @@ def _run_fbx_export_unified(op, kwargs: dict, anim_ctx: dict) -> bool:
         return animations, animated, frame_start, frame_end
 
     restore_scene_rest_pose(anim_ctx)
-    export_fbx_bin.fbx_animations = unified_fbx_animations
+    transformed_meshes = []
+    if can_hook_yup:
+        for me in bpy.data.meshes:
+            try:
+                me.transform(rot_yup, shape_keys=True)
+            except TypeError:
+                me.transform(rot_yup)
+            me.update()
+            transformed_meshes.append(me)
+        kwargs = dict(kwargs)
+        kwargs["use_space_transform"] = False
+        export_fbx_bin.ObjectWrapper.fbx_object_matrix = yup_fbx_object_matrix
+
+    if can_hook_anim and need_unified_anim:
+        export_fbx_bin.fbx_animations = unified_fbx_animations
+
     try:
         op(**kwargs)
     finally:
-        export_fbx_bin.fbx_animations = orig_fbx_animations
+        if can_hook_anim and need_unified_anim:
+            export_fbx_bin.fbx_animations = orig_fbx_animations
+        if can_hook_yup and orig_fbx_object_matrix is not None:
+            export_fbx_bin.ObjectWrapper.fbx_object_matrix = orig_fbx_object_matrix
+            for me in transformed_meshes:
+                try:
+                    me.transform(rot_yup_inv, shape_keys=True)
+                except TypeError:
+                    me.transform(rot_yup_inv)
+                me.update()
     return True
 
 
@@ -974,7 +1025,8 @@ def export_model(
         }
         kwargs = filter_operator_kwargs(op, raw_kwargs)
         anim_ctx = capture_animation_context(gltf_rest or {})
-        _run_fbx_export_unified(op, kwargs, anim_ctx)
+        use_native_yup = not has_armature
+        _run_fbx_export_unified(op, kwargs, anim_ctx, native_yup=use_native_yup)
 
     elif out_format == "obj":
         normalize_materials_for_legacy_export()

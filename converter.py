@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from blender_env import CREATE_NO_WINDOW, get_resource_path
+from unity_helper import generate_unity_auto_animator_script
 
 SUPPORTED_INPUT_EXTS = {".glb", ".gltf", ".obj", ".fbx"}
 
@@ -34,6 +35,8 @@ class ConvertOptions:
     preserve_shape_keys: bool = True
     triangulate: bool = False
     global_scale: float = 1.0
+    wrap_in_folder: bool = True
+    generate_unity_animator: bool = False
 
 
 @dataclass
@@ -48,6 +51,7 @@ class ConversionResult:
     error: str = ""
     textures_dir: Optional[str] = None
     material_manifest: Optional[str] = None
+    unity_animator_script: Optional[str] = None
 
 
 LogCallback = Callable[[str, str], None]  # (level, message)
@@ -85,17 +89,23 @@ def resolve_output_path(
     base_root: Path,
     output_dir: Optional[Path],
     output_format: str,
+    wrap_in_folder: bool = True,
 ) -> Path:
     ext = "." + output_format.lower().lstrip(".")
     if output_dir is None:
         target_dir = input_path.parent / f"converted_{output_format.lower()}"
+        if wrap_in_folder:
+            target_dir = target_dir / input_path.stem
         out = target_dir / f"{input_path.stem}{ext}"
     else:
         try:
             rel = input_path.parent.relative_to(base_root)
         except ValueError:
             rel = Path(".")
-        out = output_dir / rel / f"{input_path.stem}{ext}"
+        target_dir = output_dir / rel
+        if wrap_in_folder:
+            target_dir = target_dir / input_path.stem
+        out = target_dir / f"{input_path.stem}{ext}"
 
     # Avoid overwriting the exact same input file in place
     if out.resolve() == input_path.resolve():
@@ -216,16 +226,39 @@ def convert_single_file(
                     error=f"读取转换报告失败: {exc}",
                 )
             if rep.get("ok"):
+                out_file = Path(rep["output"])
+                stats = rep.get("stats", {})
+                warnings = list(rep.get("warnings", []))
+                unity_script_str: Optional[str] = None
+
+                if (
+                    options.generate_unity_animator
+                    and options.preset.lower() == "unity"
+                    and options.output_format.lower() == "fbx"
+                ):
+                    if options.export_animations and int(stats.get("action_count", 0)) > 0:
+                        try:
+                            script_path = generate_unity_auto_animator_script(
+                                out_file,
+                                stats.get("actions", []),
+                            )
+                            unity_script_str = str(script_path)
+                        except Exception as exc:
+                            warnings.append(f"生成 Unity 默认 Animator 脚本失败: {exc}")
+                    else:
+                        warnings.append("模型不含可导出动画片段，已跳过生成 Unity 默认 Animator 脚本。")
+
                 return ConversionResult(
                     ok=True,
                     input_path=input_path,
-                    output_path=Path(rep["output"]),
+                    output_path=out_file,
                     elapsed_sec=elapsed,
                     output_size_bytes=int(rep.get("output_size_bytes", 0)),
-                    stats=rep.get("stats", {}),
-                    warnings=rep.get("warnings", []),
+                    stats=stats,
+                    warnings=warnings,
                     textures_dir=rep.get("textures_dir"),
                     material_manifest=rep.get("material_manifest"),
+                    unity_animator_script=unity_script_str,
                 )
             return ConversionResult(
                 ok=False,

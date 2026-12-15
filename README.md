@@ -42,7 +42,9 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
    - `FBX_SCALE_ALL` + `-Z Forward / Y Up`，避免进 Unity 出现 100 倍缩放与朝向错乱
    - `bake_space_transform = False`：保护骨骼蒙皮与动画不被旋转烘焙破坏
    - `bake_anim_simplify_factor = 0.0`：默认零抽帧无损烘焙，逐帧保留动画曲线
+   - **原生 Y-Up 无 `-90°` 导出（非骨骼模型）**：对 Three.js 等无骨骼层级/静态模型执行精确相似变换输出纯原生 Y-Up FBX，进 Unity 场景与动画预览均默认 `(0, 0, 0)` 正朝向，彻底告别手动改 `X = -90`
    - **统一多节点 / 骨骼 / 形态键动画打包（修复 Three.js 无骨骼多节点动画拆碎与坐标偏移）**：自动按 30fps 对齐 glTF 动画时间轴、恢复精确 glTF Rest Pose，并将多节点层级动画（如宝箱盖/锁扣/拉环/宝石协同动画）、骨骼动画与形态键（BlendShape）动画统一导出为干净的独立 FBX 动画片段（不再被 Blender 拆碎成 `节点|动画` 残缺片段）
+   - **按模型名独立子文件夹收纳 + Unity 默认 Animator 自动生成**：每个模型默认收纳到同名子目录（含 `.fbx`、贴图目录、`materials.json`）；选择 Unity 预设时可一键勾选生成 `Editor/*_AutoAnimator.cs`，整目录拖入 Unity `Assets/` 后自动创建附带全部动画状态/Trigger 切换的 `.controller` 与绑定好的 `.prefab`
    - 自动清理 Blender glTF 导入器生成的 `glTF_not_exported`（`Icosphere`）骨骼辅助网格，避免导入引擎后多出杂余 Mesh
    - 自动识别含 **BlendShape / Morph Target (`Shape Keys`)** 的网格，导出时自动关闭 `use_mesh_modifiers` 防止形态键被静默剥离
    - `mesh_smooth_type = 'FACE'` + `use_tspace = True`：保留平滑组与切线空间
@@ -72,8 +74,8 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 # 从本地 ZIP 离线安装便携版 Blender
 .\StellarMeshBridge.exe --install-blender --local-zip D:\downloads\blender-4.5.17-windows-x64.zip
 
-# 单文件或整个目录批量转换为 Unity FBX（含无损贴图提取和材质清单）
-.\StellarMeshBridge.exe --cli -i .\models -o .\out_fbx --preset unity --extract-textures --material-manifest
+# 单文件或整个目录批量转换为 Unity FBX（含无损贴图提取、材质清单和默认 Animator 脚本）
+.\StellarMeshBridge.exe --cli -i .\models -o .\out_fbx --preset unity --extract-textures --material-manifest --unity-animator
 ```
 
 ---
@@ -87,6 +89,7 @@ StellarMeshBridge/
 ├── blender_worker.py   # 无头 Blender 核心转换脚本（支持版本兼容参数过滤）
 ├── converter.py        # 批量调度器与子进程控制
 ├── threejs_prompt.py   # Three.js 建模、动画与可导出特效规范提示词模板
+├── unity_helper.py     # Unity Editor 默认 Animator + 预制体自动构建脚本生成器
 ├── win_dnd.py          # Windows 原生 WM_DROPFILES 窗口拖拽模块（零第三方依赖）
 ├── build.ps1           # 独立 venv + PyInstaller 单文件打包脚本
 ├── version_info.txt    # Windows EXE 版本与署名元数据
