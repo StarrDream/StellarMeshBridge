@@ -16,7 +16,7 @@ namespace StellarMeshBridge.Editor
 
     public static class SMBSettings
     {
-        public const string PluginVersion = "1.7.0";
+        public const string PluginVersion = "1.7.1";
         public const string ShadersFolder = "Assets/StellarMeshBridge/GeneratedShaders";
 
         private const string PrefPrefix = "StellarMeshBridge_";

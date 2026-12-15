@@ -30,7 +30,7 @@ from converter import ConvertOptions, collect_input_files, convert_single_file, 
 from threejs_prompt import load_threejs_prompt, sync_prompt_from_remote
 
 SERVER_NAME = "stellarmeshbridge"
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.7.1"
 DEFAULT_UNITY_PORT = 28461
 
 
