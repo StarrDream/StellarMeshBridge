@@ -1,0 +1,25 @@
+# Python / Virtual Environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+*.exe
+
+# Runtime & local user config
+blender_runtime/
+stellar_mesh_bridge_config.json
+model_converter_config.json
+*.zip
+*.part
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
