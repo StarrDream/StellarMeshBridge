@@ -728,15 +728,17 @@ namespace StellarMeshBridge.Editor
 
         private static Shader ResolveBaseLitShader(SMBPipelineKind pipeline)
         {
+            Shader s = null;
             switch (pipeline)
             {
                 case SMBPipelineKind.URP:
-                    return Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
+                    s = Shader.Find("Universal Render Pipeline/Lit");
+                    break;
                 case SMBPipelineKind.HDRP:
-                    return Shader.Find("HDRP/Lit") ?? Shader.Find("Standard");
-                default:
-                    return Shader.Find("Standard");
+                    s = Shader.Find("HDRP/Lit");
+                    break;
             }
+            return s != null ? s : Shader.Find("Standard");
         }
 
         private static bool SyncMaterials(
@@ -1444,7 +1446,9 @@ namespace StellarMeshBridge.Editor
 
                 var existingStates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 AnimationClip defaultClip = clips.FirstOrDefault(
-                    c => c.name.IndexOf("idle", StringComparison.OrdinalIgnoreCase) >= 0) ?? clips[0];
+                    c => c.name.IndexOf("idle", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (defaultClip == null)
+                    defaultClip = clips[0];
                 AnimatorState preferredDefault = null;
 
                 foreach (ChildAnimatorState cs in sm.states)
@@ -1515,7 +1519,9 @@ namespace StellarMeshBridge.Editor
                     {
                         if (controller != null)
                         {
-                            Animator anim = instance.GetComponent<Animator>() ?? instance.AddComponent<Animator>();
+                            Animator anim = instance.GetComponent<Animator>();
+                            if (anim == null)
+                                anim = instance.AddComponent<Animator>();
                             anim.runtimeAnimatorController = controller;
                         }
                         ApplyVfxRendererSettings(instance, specs);
@@ -1539,7 +1545,9 @@ namespace StellarMeshBridge.Editor
                             bool prefabChanged = false;
                             if (needAnimFix)
                             {
-                                Animator anim = contents.GetComponent<Animator>() ?? contents.AddComponent<Animator>();
+                                Animator anim = contents.GetComponent<Animator>();
+                                if (anim == null)
+                                    anim = contents.AddComponent<Animator>();
                                 anim.runtimeAnimatorController = controller;
                                 prefabChanged = true;
                             }
