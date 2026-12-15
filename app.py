@@ -34,7 +34,11 @@ from converter import (
     convert_single_file,
     resolve_output_path,
 )
-from threejs_prompt import THREEJS_MODEL_SPEC_PROMPT
+from threejs_prompt import (
+    ensure_external_prompt_file,
+    load_threejs_prompt,
+    sync_prompt_from_remote,
+)
 from win_dnd import WinDropTarget
 
 APP_TITLE = "3D 模型高保真转换工具（GLB / GLTF → Unity / UE / Godot）"
@@ -130,6 +134,7 @@ def run_cli(argv: list[str]) -> int:
     )
     parser.add_argument("--cli", action="store_true", help="强制命令行无界面模式")
     parser.add_argument("--print-prompt", action="store_true", help="输出 Three.js 建模与特效规范提示词并退出")
+    parser.add_argument("--update-prompt", action="store_true", help="从 GitHub 同步最新 Three.js 建模规范提示词 (.md) 并退出")
     parser.add_argument("--detect-blender", action="store_true", help="检测当前可用 Blender 环境并退出")
     parser.add_argument("--install-blender", action="store_true", help="下载并安装便携版 Blender 4.5 LTS")
     parser.add_argument("--local-zip", type=str, default=None, help="配合 --install-blender 使用本地 Blender ZIP 包离线安装")
@@ -152,8 +157,17 @@ def run_cli(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     if args.print_prompt:
-        print(THREEJS_MODEL_SPEC_PROMPT)
+        print(load_threejs_prompt().prompt_text)
         return 0
+
+    if args.update_prompt:
+        try:
+            saved_path, source_name, loaded = sync_prompt_from_remote()
+            print(f"[OK] 已从 {source_name} 同步最新提示词 ({len(loaded.prompt_text)} 字符) -> {saved_path}")
+            return 0
+        except Exception as exc:
+            print(f"[ERROR] 更新提示词失败: {exc}", file=sys.stderr)
+            return 1
 
     if args.detect_blender:
         info = detect_blender(args.blender)
@@ -587,11 +601,12 @@ def run_gui(initial_paths: list[Path]) -> int:
 
         def _on_copy_prompt(self) -> None:
             try:
+                loaded = load_threejs_prompt()
                 self.root.clipboard_clear()
-                self.root.clipboard_append(THREEJS_MODEL_SPEC_PROMPT)
+                self.root.clipboard_append(loaded.prompt_text)
                 self.root.update_idletasks()
                 self._log(
-                    "[规范] 已复制 Three.js 建模/动画/特效规范提示词到剪贴板，可直接粘贴给 AI 生成标准 GLB 模型。",
+                    f"[规范] 已复制 Three.js 建模规范提示词到剪贴板（{loaded.source_label}）。",
                     "OK",
                 )
                 self.btn_copy_prompt.configure(text="已复制规范 ✓")
@@ -602,8 +617,8 @@ def run_gui(initial_paths: list[Path]) -> int:
         def _on_preview_prompt(self) -> None:
             win = tk.Toplevel(self.root)
             win.title("Three.js 建模、动画与特效生成规范提示词")
-            win.geometry("760x580")
-            win.minsize(600, 420)
+            win.geometry("820x620")
+            win.minsize(640, 440)
             win.transient(self.root)
 
             frame = ttk.Frame(win, padding=12)
@@ -611,9 +626,17 @@ def run_gui(initial_paths: list[Path]) -> int:
 
             ttk.Label(
                 frame,
-                text="将以下规范提示词直接发给 AI，可确保生成的 Three.js 模型、多节点动画与网格特效 100% 兼容 GLB → Unity/UE/Godot FBX 无损转换：",
+                text="将以下规范提示词直接发给 AI，可确保生成的 Three.js 模型、动画与特效兼容 Unity (glTFast) / UE / Godot 及 StellarMeshBridge 转换：",
                 foreground="#333333",
-                wraplength=720,
+                wraplength=780,
+            ).pack(anchor="w", pady=(0, 4))
+
+            source_var = tk.StringVar(value="")
+            ttk.Label(
+                frame,
+                textvariable=source_var,
+                foreground="#666666",
+                wraplength=780,
             ).pack(anchor="w", pady=(0, 8))
 
             txt = scrolledtext.ScrolledText(
@@ -622,8 +645,16 @@ def run_gui(initial_paths: list[Path]) -> int:
                 font=("Microsoft YaHei UI", 9),
             )
             txt.pack(fill="both", expand=True)
-            txt.insert("1.0", THREEJS_MODEL_SPEC_PROMPT)
-            txt.configure(state="disabled")
+
+            def _reload_text() -> None:
+                loaded = load_threejs_prompt()
+                source_var.set(f"当前读取：{loaded.source_label}（修改该 .md 或从 GitHub 更新后立即生效，无需重新打包）")
+                txt.configure(state="normal")
+                txt.delete("1.0", "end")
+                txt.insert("1.0", loaded.prompt_text)
+                txt.configure(state="disabled")
+
+            _reload_text()
 
             btn_bar = ttk.Frame(frame)
             btn_bar.pack(fill="x", pady=(10, 0))
@@ -633,6 +664,54 @@ def run_gui(initial_paths: list[Path]) -> int:
                 copy_btn.configure(text="已复制到剪贴板 ✓")
                 win.after(1800, lambda: copy_btn.configure(text="一键复制全部规范"))
 
+            def _open_local_md():
+                try:
+                    md_path = ensure_external_prompt_file()
+                    os.startfile(str(md_path))
+                    self._log(f"[规范] 已打开本地提示词文档：{md_path}", "INFO")
+                    _reload_text()
+                except Exception as exc:
+                    messagebox.showerror("打开失败", f"无法打开提示词文档：\n{exc}", parent=win)
+
+            def _sync_remote():
+                sync_btn.configure(state="disabled", text="正在同步...")
+                source_var.set("正在从 GitHub / CDN 拉取最新 prompts/threejs_modeling_prompt.md ...")
+
+                def _worker():
+                    try:
+                        saved_path, src_name, loaded = sync_prompt_from_remote()
+
+                        def _ok():
+                            if not win.winfo_exists():
+                                return
+                            sync_btn.configure(state="normal", text="从 GitHub 更新规范")
+                            _reload_text()
+                            self._log(
+                                f"[规范] 已从 {src_name} 同步最新提示词 ({len(loaded.prompt_text)} 字符) -> {saved_path}",
+                                "OK",
+                            )
+                            messagebox.showinfo(
+                                "更新完成",
+                                f"已从 {src_name} 同步最新提示词文档！\n保存路径：{saved_path}",
+                                parent=win,
+                            )
+
+                        self.root.after(0, _ok)
+                    except Exception as exc:
+                        err = str(exc)
+
+                        def _fail():
+                            if not win.winfo_exists():
+                                return
+                            sync_btn.configure(state="normal", text="从 GitHub 更新规范")
+                            _reload_text()
+                            self._log(f"[规范] 在线更新失败：{err}", "ERR")
+                            messagebox.showerror("更新失败", f"无法同步远程提示词：\n{err}", parent=win)
+
+                        self.root.after(0, _fail)
+
+                threading.Thread(target=_worker, daemon=True).start()
+
             copy_btn = ttk.Button(
                 btn_bar,
                 text="一键复制全部规范",
@@ -640,6 +719,26 @@ def run_gui(initial_paths: list[Path]) -> int:
                 style="Accent.TButton",
             )
             copy_btn.pack(side="left")
+
+            sync_btn = ttk.Button(
+                btn_bar,
+                text="从 GitHub 更新规范",
+                command=_sync_remote,
+            )
+            sync_btn.pack(side="left", padx=(8, 0))
+
+            ttk.Button(
+                btn_bar,
+                text="打开本地 .md",
+                command=_open_local_md,
+            ).pack(side="left", padx=(8, 0))
+
+            ttk.Button(
+                btn_bar,
+                text="重新读取",
+                command=_reload_text,
+            ).pack(side="left", padx=(8, 0))
+
             ttk.Button(btn_bar, text="关闭", command=win.destroy, width=10).pack(side="right")
 
         def _on_copy_qq(self) -> None:
@@ -994,6 +1093,7 @@ def main() -> int:
     cli_flags = {
         "--cli",
         "--print-prompt",
+        "--update-prompt",
         "--detect-blender",
         "--install-blender",
         "-i",

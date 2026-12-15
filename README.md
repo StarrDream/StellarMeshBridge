@@ -36,7 +36,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 1. **一站式 Blender 环境管理**
    - 自动检测顺序：同目录 `blender_runtime/` → 已保存配置 → 系统 `PATH` → `Program Files\Blender Foundation`
-   - 一键从 Blender 官方源下载最新 **4.5 LTS Windows x64 ZIP**，自动校验 **SHA-256** 并开启 `portable` 隔离模式（不写注册表、不污染 `AppData`）
+   - 一键从 Blender 官方源下载最新 **4.5 LTS Windows x64 ZIP**，内置 **HTTP Range 断点续传、自动重试与国内镜像源回退（NJU / 清华 TUNA / 阿里云）**，自动校验官方 **SHA-256** 并开启 `portable` 隔离模式（不写注册表、不污染 `AppData`）
    - 支持**从本地 ZIP 离线安装**或手动指定已有 `blender.exe`
 2. **高保真转换参数（针对 Unity / UE / Godot 优化）**
    - `FBX_SCALE_ALL` + `-Z Forward / Y Up`，避免进 Unity 出现 100 倍缩放与朝向错乱
@@ -57,7 +57,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
    - 可选**同时提取无损 PNG 贴图目录**及 **PBR 材质参数清单 (`materials.json`)**，便于进 Unity 后使用原生 `TextureImporter` 压缩（ASTC/BC7）与材质还原
    - **修复 GLB 转 FBX 多贴图路径与内嵌丢失**：导出前自动将内置打包贴图实体化为唯一无损 PNG 并重绑 `filepath`，彻底解决 Blender 导出 FBX 时所有贴图撞车成裸 `*.fbm` 目录、丢贴图以及进 Unity 发灰（`DiffuseColor=0.8`）和带染色系数丢贴图的问题
    - **支持原生窗口拖拽**：基于 Windows 原生 `WM_DROPFILES`（零第三方依赖），可直接把单个/多个模型或整个目录拖入窗口，同时保留按钮选取与 `Delete` 快捷键移除
-   - **内置「一键复制 Three.js 建模规范提示词」**：界面底部提供一键复制与预览弹窗，可直接发给 AI 生成 100% 兼容 GLB → Unity/UE/Godot FBX 的 Three.js 模型、标准动画及风格化网格特效
+   - **独立外置 Markdown 规范提示词（免重新构建热更新）**：Three.js 建模、动画与特效规范提示词独立存放在 `prompts/threejs_modeling_prompt.md`，软件每次点击复制/查看均实时读取该 `.md` 文件；后续只需编辑本地 `.md` 或向 GitHub 推送更新后的提示词文档，用户在软件内点击 **「从 GitHub 更新规范」**（或 CLI `--update-prompt`）即可获取最新提示词，**完全无需重新编译打包软件**
    - 每个文件转换后自动统计并输出：网格数、顶点数、三角面数、材质数、贴图数、骨骼数、BlendShape 数、动画列表与兼容性提示。
 
 ---
@@ -68,8 +68,11 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 # 查看版本与作者信息
 .\StellarMeshBridge.exe --version
 
-# 输出 Three.js 建模/动画/特效规范提示词
+# 输出 Three.js 建模/动画/特效规范提示词（动态读取 prompts/threejs_modeling_prompt.md）
 .\StellarMeshBridge.exe --print-prompt
+
+# 从 GitHub 同步最新 Three.js 建模规范提示词到本地 prompts/threejs_modeling_prompt.md（无需重打包）
+.\StellarMeshBridge.exe --update-prompt
 
 # 检测本机 Blender 环境
 .\StellarMeshBridge.exe --detect-blender
@@ -90,11 +93,13 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 ```text
 StellarMeshBridge/
+├── prompts/
+│   └── threejs_modeling_prompt.md  # 独立外置 Three.js 生产级建模与 GLB 导出规范提示词（可独立更新，免重构建）
 ├── app.py              # GUI + CLI 双模式主程序
-├── blender_env.py      # Blender 环境探测、4.5 LTS 便携版下载/SHA-256 校验与离线解压
+├── blender_env.py      # Blender 环境探测、4.5 LTS 便携版断点续传下载/镜像回退/SHA-256 校验与离线解压
 ├── blender_worker.py   # 无头 Blender 核心转换脚本（支持版本兼容参数过滤）
 ├── converter.py        # 批量调度器与子进程控制
-├── threejs_prompt.py   # Three.js 建模、动画与可导出特效规范提示词模板
+├── threejs_prompt.py   # 提示词文档动态读取与 GitHub 远程热更新加载器
 ├── unity_helper.py     # Unity Editor 材质/Shader/默认 Animator/预制体自动构建脚本生成器
 ├── unity_shaders.py    # 管线自适应 URP / Built-in 顶点色 PBR 与透明发光 VFX Shader 模板
 ├── win_dnd.py          # Windows 原生 WM_DROPFILES 窗口拖拽模块（零第三方依赖）
