@@ -16,6 +16,24 @@ namespace StellarMeshBridge.Editor
     {
         private Vector2 _scroll;
         private string _logMessage = "";
+        private int _cachedLegacyScriptCount;
+        private double _lastLegacyScanTime = -99.0;
+
+        private void OnEnable()
+        {
+            RefreshLegacyCount();
+        }
+
+        private void OnFocus()
+        {
+            RefreshLegacyCount();
+        }
+
+        private void RefreshLegacyCount()
+        {
+            _cachedLegacyScriptCount = SMBAssetBuilder.FindLegacyAutoAnimatorScripts().Count;
+            _lastLegacyScanTime = EditorApplication.timeSinceStartup;
+        }
 
         [MenuItem("Tools/StellarMeshBridge/Control Panel", priority = 1)]
         public static void Open()
@@ -217,6 +235,22 @@ namespace StellarMeshBridge.Editor
         {
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
             EditorGUILayout.LabelField("3. 管线材质同步与渲染预览自检", EditorStyles.boldLabel);
+
+            if (EditorApplication.timeSinceStartup - _lastLegacyScanTime > 10.0)
+                RefreshLegacyCount();
+
+            if (_cachedLegacyScriptCount > 0)
+            {
+                EditorGUILayout.HelpBox(
+                    $"检测到工程中存在 {_cachedLegacyScriptCount} 个旧版单模型 *_AutoAnimator.cs 脚本。为避免冲突，插件已自动跳过对应模型；点击下方按钮清理后即可切换为插件统一管理（零重编译）。",
+                    MessageType.Warning);
+                if (GUILayout.Button($"一键清理 {_cachedLegacyScriptCount} 个旧版 *_AutoAnimator.cs 脚本"))
+                {
+                    int n = SMBAssetBuilder.CleanupLegacyAutoAnimatorScripts();
+                    RefreshLegacyCount();
+                    _logMessage = $"已清理 {n} 个旧版 *_AutoAnimator.cs 脚本，现由 UPM 插件统一接管。";
+                }
+            }
 
             EditorGUILayout.BeginHorizontal();
             if (GUILayout.Button("按当前管线重新同步全部模型"))
