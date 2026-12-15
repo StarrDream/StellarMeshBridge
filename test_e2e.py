@@ -1,4 +1,4 @@
-"""End-to-end verification test for StellarMeshBridge.exe (v1.5.1)."""
+"""End-to-end verification test for StellarMeshBridge.exe (v1.6.0)."""
 
 from __future__ import annotations
 
@@ -475,7 +475,7 @@ def main() -> int:
         print("\n=== 8. Testing stylized Three.js flame VFX (Morph Target + TRS + Emissive) ===")
         verify_stylized_flame_vfx(tmp_p)
 
-        print("\n=== 9. Testing CLI --version (1.5.1) and --print-prompt ===")
+        print("\n=== 9. Testing CLI --version (1.6.0) and --print-prompt ===")
         verify_cli_prompt_and_version()
 
         print("\n=== 10. Testing vertexColors + map coin texture & transparent emissive VFX ray ===")
@@ -981,7 +981,7 @@ def verify_stylized_flame_vfx(tmp_p: Path) -> None:
 def verify_cli_prompt_and_version() -> None:
     r_ver = subprocess.run([str(CONVERTER_EXE), "--version"], capture_output=True, text=True, errors="replace")
     print("CLI --version:", r_ver.stdout.strip())
-    assert r_ver.returncode == 0 and "1.5.1" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
+    assert r_ver.returncode == 0 and "1.6.0" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
 
     r_pr = subprocess.run([str(CONVERTER_EXE), "--print-prompt"], capture_output=True, text=True, errors="replace")
     assert (
@@ -1061,14 +1061,16 @@ def verify_vertex_color_and_transparent_vfx(tmp_p: Path, inspect_script: Path) -
         "asset": {"version": "2.0"},
         "extensionsUsed": ["KHR_materials_emissive_strength"],
         "scene": 0,
-        "scenes": [{"nodes": [0, 1]}],
+        "scenes": [{"nodes": [0, 1, 2]}],
         "nodes": [
             {"name": "Treasure_Coins3D", "mesh": 0},
             {"name": "VFX_RayMesh_0", "mesh": 1},
+            {"name": "Treasure_SolidGoldCoins", "mesh": 2},
         ],
         "meshes": [
             {"primitives": [{"attributes": {"POSITION": pa, "TEXCOORD_0": ua, "COLOR_0": ca}, "material": 0}]},
             {"primitives": [{"attributes": {"POSITION": pa, "TEXCOORD_0": ua}, "material": 1}]},
+            {"primitives": [{"attributes": {"POSITION": pa, "TEXCOORD_0": ua, "COLOR_0": ca}, "material": 2}]},
         ],
         "images": [
             {"name": "GoldCoinTex", "bufferView": bv_gold, "mimeType": "image/png"},
@@ -1098,6 +1100,14 @@ def verify_vertex_color_and_transparent_vfx(tmp_p: Path, inspect_script: Path) -
                 "emissiveTexture": {"index": 1},
                 "emissiveFactor": [1.0, 0.81, 0.36],
                 "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 1.85}},
+            },
+            {
+                "name": "Mat_SolidVertexColorGold",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.93, 0.58, 0.065, 1.0],
+                    "metallicFactor": 0.96,
+                    "roughnessFactor": 0.22,
+                },
             },
         ],
         "buffers": [{"byteLength": len(buf)}],
@@ -1154,37 +1164,48 @@ def verify_vertex_color_and_transparent_vfx(tmp_p: Path, inspect_script: Path) -
     assert "GoldCoinTex.png" in tex_names, f"Vertex-colored Mat_Coin3D dropped its GoldCoinTex in FBX! Got: {tex_names}"
     assert "LightRayTex.png" in tex_names, f"Mat_VFXRay dropped its LightRayTex in FBX! Got: {tex_names}"
 
-    # Verify materials.json captured real tint, alpha=0.58, is_transparent, double_sided, emission
+    # Verify materials.json captured real tint, solid vertex-color gold (NOT 0.8 gray!), alpha=0.58, emission
     mats_by_name = {m["name"]: m for m in json.loads(mat_json.read_text(encoding="utf-8"))}
     coin_m = mats_by_name["Mat_Coin3D"]
+    solid_vc_m = mats_by_name["Mat_SolidVertexColorGold"]
     vfx_m = mats_by_name["Mat_VFXRay"]
     assert coin_m["textures"].get("Base Color") == ["GoldCoinTex.png"], f"Missing coin Base Color texture in manifest: {coin_m}"
+    assert coin_m.get("uses_vertex_color") is True, f"Mat_Coin3D missing uses_vertex_color=True: {coin_m}"
     assert abs(coin_m["pbr"]["Base Color"][2] - 0.47) < 0.02, f"Coin tint lost in manifest: {coin_m}"
+    assert solid_vc_m.get("uses_vertex_color") is True, f"Mat_SolidVertexColorGold missing uses_vertex_color=True: {solid_vc_m}"
+    assert abs(solid_vc_m["pbr"]["Base Color"][0] - 0.93) < 0.02 and abs(solid_vc_m["pbr"]["Base Color"][2] - 0.065) < 0.02, (
+        f"Solid vertex-color material collapsed to 0.8 gray! Got: {solid_vc_m['pbr']['Base Color']}"
+    )
+    solid_fbx_diff = bin_fbx["materials"]["Mat_SolidVertexColorGold"]["diffuse_color"]
+    assert solid_fbx_diff is not None and solid_fbx_diff[0] > 0.85 and solid_fbx_diff[2] < 0.15, (
+        f"FBX DiffuseColor for solid vertex-color material collapsed to gray: {solid_fbx_diff}"
+    )
     assert vfx_m["is_transparent"] is True and vfx_m["double_sided"] is True, f"VFX transparent/double_sided wrong: {vfx_m}"
     assert abs(vfx_m["pbr"]["Alpha"] - 0.58) < 0.02, f"VFX alpha opacity lost: {vfx_m}"
     assert abs(vfx_m["pbr"]["Emission Strength"] - 1.85) < 0.02, f"VFX emission strength lost: {vfx_m}"
 
-    # Verify Unity Auto-Setup C# script includes native material restoration for BOTH materials
-    # plus URP 14 PreserveSpecular/Premultiply fix, VFX shadow-off, and alphaIsTransparency
+    # Verify Unity Auto-Setup C# script includes pipeline-aware VertexColor PBR & TransparentEmissiveVFX shaders
     assert unity_cs.exists(), f"Unity Auto-Setup C# script missing: {unity_cs}"
     cs = unity_cs.read_text(encoding="utf-8")
     assert "Mat_Coin3D" in cs and "GoldCoinTex.png" in cs, "Unity C# missing Mat_Coin3D spec"
     for token in (
         "Mat_VFXRay",
+        "Mat_SolidVertexColorGold",
         "LightRayTex.png",
-        "_SURFACE_TYPE_TRANSPARENT",
-        "_EMISSION",
+        "SMB_URP_LitVertexColor.shader",
+        "SMB_BuiltIn_LitVertexColor.shader",
+        "SMB_URP_TransparentEmissiveVFX.shader",
+        "SMB_BuiltIn_TransparentEmissiveVFX.shader",
+        "SRGBToLinear(input.color.rgb)",
+        "Universal Render Pipeline/Complex Lit",
+        "SpecVersionTag",
         "_BlendModePreserveSpecular",
         'DisableKeyword("_ALPHAPREMULTIPLY_ON")',
-        "_SPECULARHIGHLIGHTS_OFF",
-        "_ENVIRONMENTREFLECTIONS_OFF",
-        "_RECEIVE_SHADOWS_OFF",
         "ShadowCastingMode.Off",
         "alphaIsTransparency = true",
-        'SetFloat("_Mode", 2f)',
     ):
         assert token in cs, f"Unity C# missing `{token}`"
-    print("VertexColors coin texture + Transparent Emissive VFX URP14/Built-in restoration verified!")
+    print("VertexColors solid+textured PBR shader + Transparent Emissive VFX shader generation verified!")
 
 
 CHECK_PNG_PIXEL_CODE = r"""

@@ -48,7 +48,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
      - 每个模型默认收纳到同名子目录（含 `.fbx`、贴图目录、`materials.json`）；
      - 选择 Unity 预设可一键生成 `Editor/*_AutoAnimator.cs`，整目录拖入 Unity `Assets/` 后自动：
        - 重打包 glTF ORM/金属度/粗糙度贴图为 Unity 原生 **`_MetallicSmoothness.png`**（R=Metallic、A=1-Roughness）与 **`_AO.png`**，自动设置 Linear（非 sRGB）与 NormalMap 导入器；
-       - 自动还原 URP/HDRP/Standard 原生 PBR 材质球（含 Linear→sRGB 精确颜色、`KHR_texture_transform` UV 平铺/偏移、法线强度、`Cull Off` 双面、HDR 自发光，以及针对 URP 14+ 透明自发光材质自动关闭 `_BlendModePreserveSpecular` / `_ALPHAPREMULTIPLY_ON`、高光反射与阴影投射并开启 `alphaIsTransparency`）；
+       - **管线自适应 Shader + 全通道 PBR 材质自动还原（URP / HDRP / Built-in）**：自动识别项目渲染管线，按需生成零依赖 `SMB_*_LitVertexColor.shader`（让 Unity 完整支持 Three.js `vertexColors` 顶点色缝隙 AO）与 `SMB_*_TransparentEmissiveVFX.shader`（无阴影、无天空盒反光、LDR/HDR 保色相软压缩，彻底杜绝暖金特效偏绿/爆白），并支持 Clearcoat 自动切 `URP/Complex Lit`、Linear→sRGB 精确颜色、`KHR_texture_transform` UV 平铺/偏移、法线强度、`Cull Off` 双面与 `alphaIsTransparency`；
        - 自动创建并就地修复附带全部动画的 `.controller`（含 `Idle`/`Loop`/`Flame` 自动 `Loop Time` 且保留 `.meta` GUID）与预绑好的 `.prefab`。
    - **修复 GLB 转 FBX 多贴图与嵌套节点丢贴图**：支持 `EXT_texture_webp` WebP 贴图导入，递归解包 `vertexColors + map + tint` 多层乘法节点与独立 `alphaMap` 合成，彻底解决带顶点色金币/财宝丢贴图、`*.fbm` 撞车及发灰问题
    - 自动清理 Blender glTF 导入器生成的 `glTF_not_exported`（`Icosphere`）骨骼辅助网格，避免导入引擎后多出杂余 Mesh
@@ -95,7 +95,8 @@ StellarMeshBridge/
 ├── blender_worker.py   # 无头 Blender 核心转换脚本（支持版本兼容参数过滤）
 ├── converter.py        # 批量调度器与子进程控制
 ├── threejs_prompt.py   # Three.js 建模、动画与可导出特效规范提示词模板
-├── unity_helper.py     # Unity Editor 默认 Animator + 预制体自动构建脚本生成器
+├── unity_helper.py     # Unity Editor 材质/Shader/默认 Animator/预制体自动构建脚本生成器
+├── unity_shaders.py    # 管线自适应 URP / Built-in 顶点色 PBR 与透明发光 VFX Shader 模板
 ├── win_dnd.py          # Windows 原生 WM_DROPFILES 窗口拖拽模块（零第三方依赖）
 ├── build.ps1           # 独立 venv + PyInstaller 单文件打包脚本
 ├── version_info.txt    # Windows EXE 版本与署名元数据

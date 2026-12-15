@@ -360,25 +360,33 @@ def prepare_images_for_export(tex_dir: Path) -> dict[str, str]:
     return saved_map
 
 
-def _unwrap_rgba_multiply(socket, visited=None) -> tuple[object | None, tuple[float, float, float, float]]:
+def _unwrap_rgba_multiply(socket, visited=None) -> tuple[object | None, tuple[float, float, float, float], bool]:
     """
     Recursively trace a chain of RGBA MULTIPLY Mix nodes (e.g. glTF's
-    `TEX_IMAGE * VERTEX_COLOR * baseColorFactor` or `TEX_IMAGE * emissiveFactor`)
-    and return `(direct_tex_image_socket_or_none, accumulated_rgba_factor)`.
+    `TEX_IMAGE * VERTEX_COLOR * baseColorFactor`, `VERTEX_COLOR * baseColorFactor`,
+    or `TEX_IMAGE * emissiveFactor`) and return:
+        `(direct_tex_image_socket_or_none, accumulated_rgba_factor, has_vertex_color)`.
     """
     if visited is None:
         visited = set()
     if not socket or not socket.is_linked:
-        return None, (1.0, 1.0, 1.0, 1.0)
+        return None, (1.0, 1.0, 1.0, 1.0), False
 
     link = socket.links[0]
     node = link.from_node
     if node in visited:
-        return None, (1.0, 1.0, 1.0, 1.0)
+        return None, (1.0, 1.0, 1.0, 1.0), False
     visited.add(node)
 
     if node.type == "TEX_IMAGE":
-        return link.from_socket, (1.0, 1.0, 1.0, 1.0)
+        return link.from_socket, (1.0, 1.0, 1.0, 1.0), False
+
+    if node.type in ("VERTEX_COLOR", "ATTRIBUTE"):
+        return None, (1.0, 1.0, 1.0, 1.0), True
+
+    if node.type == "RGB" and node.outputs:
+        v = node.outputs[0].default_value
+        return None, (float(v[0]), float(v[1]), float(v[2]), float(v[3]) if len(v) > 3 else 1.0), False
 
     is_rgba_mult = (
         (node.type == "MIX" and getattr(node, "data_type", "") == "RGBA" and getattr(node, "blend_type", "") == "MULTIPLY")
@@ -386,18 +394,17 @@ def _unwrap_rgba_multiply(socket, visited=None) -> tuple[object | None, tuple[fl
     )
     if is_rgba_mult:
         found_tex = None
+        found_vc = False
         acc = [1.0, 1.0, 1.0, 1.0]
         for inp in node.inputs:
             if inp.type != "RGBA":
                 continue
             if inp.is_linked:
-                sub_node = inp.links[0].from_node
-                if sub_node.type in ("VERTEX_COLOR", "ATTRIBUTE"):
-                    # Vertex color AO cannot be carried through legacy FBX wrapper; keep texture alive
-                    continue
-                sub_tex, sub_fac = _unwrap_rgba_multiply(inp, visited)
+                sub_tex, sub_fac, sub_vc = _unwrap_rgba_multiply(inp, visited)
                 if sub_tex is not None and found_tex is None:
                     found_tex = sub_tex
+                if sub_vc:
+                    found_vc = True
                 for i in range(4):
                     acc[i] *= sub_fac[i]
             else:
@@ -406,9 +413,9 @@ def _unwrap_rgba_multiply(socket, visited=None) -> tuple[object | None, tuple[fl
                 acc[1] *= float(v[1])
                 acc[2] *= float(v[2])
                 acc[3] *= float(v[3]) if len(v) > 3 else 1.0
-        return found_tex, (acc[0], acc[1], acc[2], acc[3])
+        return found_tex, (acc[0], acc[1], acc[2], acc[3]), found_vc
 
-    return None, (1.0, 1.0, 1.0, 1.0)
+    return None, (1.0, 1.0, 1.0, 1.0), False
 
 
 def _unwrap_scalar_multiply(socket, visited=None) -> tuple[object | None, float]:
@@ -468,22 +475,33 @@ def normalize_materials_for_legacy_export() -> None:
 
         base_sock = bsdf.inputs.get("Base Color")
         if base_sock and base_sock.is_linked:
-            tex_socket, factor_rgba = _unwrap_rgba_multiply(base_sock)
+            tex_socket, factor_rgba, has_vc = _unwrap_rgba_multiply(base_sock)
             if tex_socket is not None:
                 cur_link = base_sock.links[0]
                 if cur_link.from_socket != tex_socket:
                     mat.node_tree.links.remove(cur_link)
                     mat.node_tree.links.new(tex_socket, base_sock)
                 base_sock.default_value = factor_rgba
+            elif has_vc or factor_rgba != (1.0, 1.0, 1.0, 1.0):
+                # Solid-color + VertexColor material (no Base Color texture):
+                # unlink the Mix/VertexColor node so Blender's FBX exporter writes the real
+                # baseColorFactor instead of the unused 0.8 gray default_value!
+                for lk in list(base_sock.links):
+                    mat.node_tree.links.remove(lk)
+                base_sock.default_value = factor_rgba
 
         emissive_sock = bsdf.inputs.get("Emission Color")
         if emissive_sock and emissive_sock.is_linked:
-            tex_socket, factor_rgba = _unwrap_rgba_multiply(emissive_sock)
+            tex_socket, factor_rgba, has_vc = _unwrap_rgba_multiply(emissive_sock)
             if tex_socket is not None:
                 cur_link = emissive_sock.links[0]
                 if cur_link.from_socket != tex_socket:
                     mat.node_tree.links.remove(cur_link)
                     mat.node_tree.links.new(tex_socket, emissive_sock)
+                emissive_sock.default_value = factor_rgba
+            elif has_vc or factor_rgba != (1.0, 1.0, 1.0, 1.0):
+                for lk in list(emissive_sock.links):
+                    mat.node_tree.links.remove(lk)
                 emissive_sock.default_value = factor_rgba
 
         alpha_sock = bsdf.inputs.get("Alpha")
@@ -839,6 +857,7 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
             "alpha_threshold": float(getattr(mat, "alpha_threshold", 0.5)),
             "is_transparent": False,
             "is_alpha_clip": blend_method == "CLIP",
+            "uses_vertex_color": False,
             "normal_scale": 1.0,
             "uv_scale": [1.0, 1.0],
             "uv_offset": [0.0, 0.0],
@@ -856,8 +875,10 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
                     if not sock:
                         return None
                     if sock_name in ("Base Color", "Emission Color") and sock.is_linked:
-                        tex_s, fac = _unwrap_rgba_multiply(sock)
-                        if tex_s is not None:
+                        tex_s, fac, has_vc = _unwrap_rgba_multiply(sock)
+                        if sock_name == "Base Color" and has_vc:
+                            entry["uses_vertex_color"] = True
+                        if tex_s is not None or has_vc or fac != (1.0, 1.0, 1.0, 1.0):
                             return [round(float(x), 4) for x in fac]
                     if sock_name in ("Metallic", "Roughness", "Alpha") and sock.is_linked:
                         _, _, fac, _ = _trace_scalar_channel(sock)
@@ -877,6 +898,7 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
                     "Emission Color",
                     "Emission Strength",
                     "Coat Weight",
+                    "Coat Roughness",
                     "Transmission Weight",
                     "IOR",
                 ):
