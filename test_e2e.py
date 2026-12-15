@@ -1,4 +1,4 @@
-"""End-to-end verification test for StellarMeshBridge.exe (v1.3.2)."""
+"""End-to-end verification test for StellarMeshBridge.exe (v1.4.0)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 BLENDER_EXE = Path(r"D:\WorkContent\blender_runtime\blender-4.5.17-windows-x64\blender.exe")
@@ -474,8 +475,11 @@ def main() -> int:
         print("\n=== 8. Testing stylized Three.js flame VFX (Morph Target + TRS + Emissive) ===")
         verify_stylized_flame_vfx(tmp_p)
 
-        print("\n=== 9. Testing CLI --version (1.3.2) and --print-prompt ===")
+        print("\n=== 9. Testing CLI --version (1.4.0) and --print-prompt ===")
         verify_cli_prompt_and_version()
+
+        print("\n=== 10. Testing vertexColors + map coin texture & transparent emissive VFX ray ===")
+        verify_vertex_color_and_transparent_vfx(tmp_p, inspect_script)
 
         print("\nALL E2E ASSERTIONS PASSED!")
         return 0
@@ -974,7 +978,7 @@ def verify_stylized_flame_vfx(tmp_p: Path) -> None:
 def verify_cli_prompt_and_version() -> None:
     r_ver = subprocess.run([str(CONVERTER_EXE), "--version"], capture_output=True, text=True, errors="replace")
     print("CLI --version:", r_ver.stdout.strip())
-    assert r_ver.returncode == 0 and "1.3.2" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
+    assert r_ver.returncode == 0 and "1.4.0" in r_ver.stdout, f"Unexpected --version output: {r_ver.stdout}"
 
     r_pr = subprocess.run([str(CONVERTER_EXE), "--print-prompt"], capture_output=True, text=True, errors="replace")
     assert (
@@ -985,6 +989,185 @@ def verify_cli_prompt_and_version() -> None:
         and "Z-Fighting" in r_pr.stdout
     ), f"Unexpected --print-prompt output (code={r_pr.returncode}, len={len(r_pr.stdout)})"
     print(f"CLI --print-prompt verified ({len(r_pr.stdout)} chars)")
+
+
+def _make_tiny_png(rgba: tuple[int, int, int, int]) -> bytes:
+    w, h = 4, 4
+    raw = b"".join(b"\x00" + bytes(rgba) * w for _ in range(h))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+def verify_vertex_color_and_transparent_vfx(tmp_p: Path, inspect_script: Path) -> None:
+    """
+    Regression test for:
+      1) Three.js `vertexColors: true` + `map` + tint (`Mat_Coin3D`) not dropping its texture in FBX.
+      2) Three.js transparent emissive double-sided VFX (`Mat_VFXRay`) exporting accurate metadata
+         and Unity Auto-Material restoration C# specs (Transparent + Cull Off + HDR Emission).
+    """
+    glb_path = tmp_p / "coins_and_vfx.glb"
+    out_root = tmp_p / "out_coins_vfx"
+    fbx_path = out_root / "coins_and_vfx" / "coins_and_vfx.fbx"
+    mat_json = out_root / "coins_and_vfx" / "coins_and_vfx_materials.json"
+    unity_cs = out_root / "coins_and_vfx" / "Editor" / "coins_and_vfx_AutoAnimator.cs"
+    ins_report = tmp_p / "coins_vfx_inspect.json"
+
+    pos = [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0]
+    uv = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    col = [0.6, 0.5, 0.4, 0.8, 0.7, 0.6, 1.0, 0.9, 0.8]
+    png_gold = _make_tiny_png((215, 165, 65, 255))
+    png_ray = _make_tiny_png((255, 220, 120, 140))
+
+    buf = bytearray()
+    bvs = []
+    accs = []
+
+    def add_bv(data: bytes, tgt=None) -> int:
+        while len(buf) % 4:
+            buf.append(0)
+        off = len(buf)
+        buf.extend(data)
+        bv = {"buffer": 0, "byteOffset": off, "byteLength": len(data)}
+        if tgt is not None:
+            bv["target"] = tgt
+        bvs.append(bv)
+        return len(bvs) - 1
+
+    def add_acc(vals: list[float], at: str, tgt=None, mm=False) -> int:
+        bvi = add_bv(struct.pack("<" + "f" * len(vals), *vals), tgt)
+        cp = {"VEC2": 2, "VEC3": 3}[at]
+        a = {"bufferView": bvi, "componentType": 5126, "count": len(vals) // cp, "type": at}
+        if mm:
+            a["min"] = [min(vals[i::cp]) for i in range(cp)]
+            a["max"] = [max(vals[i::cp]) for i in range(cp)]
+        accs.append(a)
+        return len(accs) - 1
+
+    pa = add_acc(pos, "VEC3", 34962, True)
+    ua = add_acc(uv, "VEC2", 34962)
+    ca = add_acc(col, "VEC3", 34962)
+    bv_gold = add_bv(png_gold)
+    bv_ray = add_bv(png_ray)
+
+    gltf = {
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["KHR_materials_emissive_strength"],
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [
+            {"name": "Treasure_Coins3D", "mesh": 0},
+            {"name": "VFX_RayMesh_0", "mesh": 1},
+        ],
+        "meshes": [
+            {"primitives": [{"attributes": {"POSITION": pa, "TEXCOORD_0": ua, "COLOR_0": ca}, "material": 0}]},
+            {"primitives": [{"attributes": {"POSITION": pa, "TEXCOORD_0": ua}, "material": 1}]},
+        ],
+        "images": [
+            {"name": "GoldCoinTex", "bufferView": bv_gold, "mimeType": "image/png"},
+            {"name": "LightRayTex", "bufferView": bv_ray, "mimeType": "image/png"},
+        ],
+        "textures": [{"source": 0}, {"source": 1}],
+        "materials": [
+            {
+                "name": "Mat_Coin3D",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": 0},
+                    "baseColorFactor": [1.0, 0.88, 0.47, 1.0],
+                    "metallicFactor": 0.96,
+                    "roughnessFactor": 0.22,
+                },
+            },
+            {
+                "name": "Mat_VFXRay",
+                "alphaMode": "BLEND",
+                "doubleSided": True,
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": 1},
+                    "baseColorFactor": [1.0, 1.0, 1.0, 0.58],
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.2,
+                },
+                "emissiveTexture": {"index": 1},
+                "emissiveFactor": [1.0, 0.81, 0.36],
+                "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 1.85}},
+            },
+        ],
+        "buffers": [{"byteLength": len(buf)}],
+        "bufferViews": bvs,
+        "accessors": accs,
+    }
+    jb = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    while len(jb) % 4:
+        jb += b" "
+    while len(buf) % 4:
+        buf.append(0)
+    glb_path.write_bytes(
+        struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(jb) + 8 + len(buf))
+        + struct.pack("<II", len(jb), 0x4E4F534A)
+        + jb
+        + struct.pack("<II", len(buf), 0x004E4942)
+        + buf
+    )
+
+    r_conv = subprocess.run(
+        [
+            str(CONVERTER_EXE),
+            "--cli",
+            "--blender",
+            str(BLENDER_EXE),
+            "-i",
+            str(glb_path),
+            "-o",
+            str(out_root),
+            "--preset",
+            "unity",
+            "--extract-textures",
+            "--material-manifest",
+            "--unity-animator",
+        ],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    print(r_conv.stdout)
+    assert r_conv.returncode == 0 and fbx_path.exists(), f"Coins/VFX conversion failed: {r_conv.stderr}"
+
+    r_ins = subprocess.run(
+        [str(BLENDER_EXE), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(inspect_script), "--", str(fbx_path), str(ins_report)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert r_ins.returncode == 0, f"Coins/VFX inspect failed: {r_ins.stderr}"
+    bin_fbx = json.loads(ins_report.read_text(encoding="utf-8"))["binary_fbx"]
+    tex_names = sorted(Path(t["relative_filename"]).name for t in bin_fbx["textures"])
+    print("Coins/VFX FBX Embedded Textures:", tex_names)
+    assert "GoldCoinTex.png" in tex_names, f"Vertex-colored Mat_Coin3D dropped its GoldCoinTex in FBX! Got: {tex_names}"
+    assert "LightRayTex.png" in tex_names, f"Mat_VFXRay dropped its LightRayTex in FBX! Got: {tex_names}"
+
+    # Verify materials.json captured real tint, alpha=0.58, is_transparent, double_sided, emission
+    mats_by_name = {m["name"]: m for m in json.loads(mat_json.read_text(encoding="utf-8"))}
+    coin_m = mats_by_name["Mat_Coin3D"]
+    vfx_m = mats_by_name["Mat_VFXRay"]
+    assert coin_m["textures"].get("Base Color") == ["GoldCoinTex.png"], f"Missing coin Base Color texture in manifest: {coin_m}"
+    assert abs(coin_m["pbr"]["Base Color"][2] - 0.47) < 0.02, f"Coin tint lost in manifest: {coin_m}"
+    assert vfx_m["is_transparent"] is True and vfx_m["double_sided"] is True, f"VFX transparent/double_sided wrong: {vfx_m}"
+    assert abs(vfx_m["pbr"]["Alpha"] - 0.58) < 0.02, f"VFX alpha opacity lost: {vfx_m}"
+    assert abs(vfx_m["pbr"]["Emission Strength"] - 1.85) < 0.02, f"VFX emission strength lost: {vfx_m}"
+
+    # Verify Unity Auto-Setup C# script includes native material restoration for BOTH materials
+    assert unity_cs.exists(), f"Unity Auto-Setup C# script missing: {unity_cs}"
+    cs = unity_cs.read_text(encoding="utf-8")
+    assert "Mat_Coin3D" in cs and "GoldCoinTex.png" in cs, "Unity C# missing Mat_Coin3D spec"
+    assert "Mat_VFXRay" in cs and "LightRayTex.png" in cs and "_SURFACE_TYPE_TRANSPARENT" in cs and "_EMISSION" in cs, (
+        "Unity C# missing transparent/emissive Mat_VFXRay restoration"
+    )
+    print("VertexColors coin texture + Transparent Emissive VFX Unity material restoration verified!")
 
 
 if __name__ == "__main__":

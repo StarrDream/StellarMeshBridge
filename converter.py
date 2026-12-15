@@ -236,17 +236,20 @@ def convert_single_file(
                     and options.preset.lower() == "unity"
                     and options.output_format.lower() == "fbx"
                 ):
-                    if options.export_animations and int(stats.get("action_count", 0)) > 0:
+                    materials_data = rep.get("materials", [])
+                    has_anim = options.export_animations and int(stats.get("action_count", 0)) > 0
+                    if has_anim or materials_data:
                         try:
                             script_path = generate_unity_auto_animator_script(
                                 out_file,
-                                stats.get("actions", []),
+                                stats.get("actions", []) if has_anim else [],
+                                materials_data,
                             )
                             unity_script_str = str(script_path)
                         except Exception as exc:
-                            warnings.append(f"生成 Unity 默认 Animator 脚本失败: {exc}")
+                            warnings.append(f"生成 Unity 自动构建脚本失败: {exc}")
                     else:
-                        warnings.append("模型不含可导出动画片段，已跳过生成 Unity 默认 Animator 脚本。")
+                        warnings.append("模型不含动画与材质，已跳过生成 Unity 自动构建脚本。")
 
                 return ConversionResult(
                     ok=True,

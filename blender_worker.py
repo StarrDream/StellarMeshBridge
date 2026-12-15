@@ -359,15 +359,104 @@ def prepare_images_for_export(tex_dir: Path) -> dict[str, str]:
     return saved_map
 
 
+def _unwrap_rgba_multiply(socket, visited=None) -> tuple[object | None, tuple[float, float, float, float]]:
+    """
+    Recursively trace a chain of RGBA MULTIPLY Mix nodes (e.g. glTF's
+    `TEX_IMAGE * VERTEX_COLOR * baseColorFactor` or `TEX_IMAGE * emissiveFactor`)
+    and return `(direct_tex_image_socket_or_none, accumulated_rgba_factor)`.
+    """
+    if visited is None:
+        visited = set()
+    if not socket or not socket.is_linked:
+        return None, (1.0, 1.0, 1.0, 1.0)
+
+    link = socket.links[0]
+    node = link.from_node
+    if node in visited:
+        return None, (1.0, 1.0, 1.0, 1.0)
+    visited.add(node)
+
+    if node.type == "TEX_IMAGE":
+        return link.from_socket, (1.0, 1.0, 1.0, 1.0)
+
+    is_rgba_mult = (
+        (node.type == "MIX" and getattr(node, "data_type", "") == "RGBA" and getattr(node, "blend_type", "") == "MULTIPLY")
+        or (node.type == "MIX_RGB" and getattr(node, "blend_type", "") == "MULTIPLY")
+    )
+    if is_rgba_mult:
+        found_tex = None
+        acc = [1.0, 1.0, 1.0, 1.0]
+        for inp in node.inputs:
+            if inp.type != "RGBA":
+                continue
+            if inp.is_linked:
+                sub_node = inp.links[0].from_node
+                if sub_node.type in ("VERTEX_COLOR", "ATTRIBUTE"):
+                    # Vertex color AO cannot be carried through legacy FBX wrapper; keep texture alive
+                    continue
+                sub_tex, sub_fac = _unwrap_rgba_multiply(inp, visited)
+                if sub_tex is not None and found_tex is None:
+                    found_tex = sub_tex
+                for i in range(4):
+                    acc[i] *= sub_fac[i]
+            else:
+                v = inp.default_value
+                acc[0] *= float(v[0])
+                acc[1] *= float(v[1])
+                acc[2] *= float(v[2])
+                acc[3] *= float(v[3]) if len(v) > 3 else 1.0
+        return found_tex, (acc[0], acc[1], acc[2], acc[3])
+
+    return None, (1.0, 1.0, 1.0, 1.0)
+
+
+def _unwrap_scalar_multiply(socket, visited=None) -> tuple[object | None, float]:
+    """
+    Recursively trace a chain of MATH MULTIPLY nodes (e.g. glTF's
+    `TEX_IMAGE.Alpha * opacity`) and return `(tex_alpha_socket_or_none, scalar_factor)`.
+    """
+    if visited is None:
+        visited = set()
+    if not socket or not socket.is_linked:
+        return None, 1.0
+
+    link = socket.links[0]
+    node = link.from_node
+    if node in visited:
+        return None, 1.0
+    visited.add(node)
+
+    if node.type == "TEX_IMAGE":
+        return link.from_socket, 1.0
+
+    if node.type == "MATH" and getattr(node, "operation", "") == "MULTIPLY":
+        found_tex = None
+        acc = 1.0
+        for inp in node.inputs[:2]:
+            if inp.is_linked:
+                sub_tex, sub_fac = _unwrap_scalar_multiply(inp, visited)
+                if sub_tex is not None and found_tex is None:
+                    found_tex = sub_tex
+                acc *= sub_fac
+            else:
+                acc *= float(inp.default_value)
+        return found_tex, acc
+
+    return None, 1.0
+
+
 def normalize_materials_for_legacy_export() -> None:
     """
     Adjust Principled BSDF graphs for Blender's FBX / OBJ `PrincipledBSDFWrapper`:
     1. When Base Color is linked directly to an Image Texture, reset the unused
        Base Color default_value from Blender's 0.8 gray to (1, 1, 1, 1) so Unity
        does not multiply the Base Map by 0.8.
-    2. When glTF importer inserted a Multiply Mix node (baseColorTexture * baseColorFactor),
-       connect TEX_IMAGE directly to Base Color and move the constant tint factor
-       into Base Color's default_value so FBX preserves BOTH texture and tint.
+    2. When glTF importer inserted single or nested Multiply Mix nodes
+       (e.g. `TEX_IMAGE * VERTEX_COLOR * baseColorFactor` or `TEX_IMAGE * emissiveFactor`),
+       recursively unwrap them, connect TEX_IMAGE directly to the Principled BSDF socket,
+       and store the accumulated constant tint factor in `default_value` so FBX never
+       drops textures on vertex-colored meshes (such as coins) or tinted VFX materials.
+    3. Unwrap `MATH(MULTIPLY)` on Alpha (`TEX_IMAGE.Alpha * opacity`) similarly.
     """
     for mat in bpy.data.materials:
         if not (mat.use_nodes and mat.node_tree):
@@ -378,30 +467,35 @@ def normalize_materials_for_legacy_export() -> None:
 
         base_sock = bsdf.inputs.get("Base Color")
         if base_sock and base_sock.is_linked:
-            link = base_sock.links[0]
-            src_node = link.from_node
-
-            if src_node.type == "TEX_IMAGE":
-                base_sock.default_value = (1.0, 1.0, 1.0, 1.0)
-            elif src_node.type == "MIX" and getattr(src_node, "data_type", "") == "RGBA" and getattr(src_node, "blend_type", "") == "MULTIPLY":
-                tex_socket = None
-                factor_rgba = None
-                for inp in src_node.inputs:
-                    if inp.type != "RGBA":
-                        continue
-                    if inp.is_linked and inp.links[0].from_node.type == "TEX_IMAGE":
-                        tex_socket = inp.links[0].from_socket
-                    elif not inp.is_linked:
-                        v = inp.default_value
-                        factor_rgba = (float(v[0]), float(v[1]), float(v[2]), float(v[3]) if len(v) > 3 else 1.0)
-                if tex_socket is not None:
-                    mat.node_tree.links.remove(link)
+            tex_socket, factor_rgba = _unwrap_rgba_multiply(base_sock)
+            if tex_socket is not None:
+                cur_link = base_sock.links[0]
+                if cur_link.from_socket != tex_socket:
+                    mat.node_tree.links.remove(cur_link)
                     mat.node_tree.links.new(tex_socket, base_sock)
-                    base_sock.default_value = factor_rgba if factor_rgba is not None else (1.0, 1.0, 1.0, 1.0)
+                base_sock.default_value = factor_rgba
+
+        emissive_sock = bsdf.inputs.get("Emission Color")
+        if emissive_sock and emissive_sock.is_linked:
+            tex_socket, factor_rgba = _unwrap_rgba_multiply(emissive_sock)
+            if tex_socket is not None:
+                cur_link = emissive_sock.links[0]
+                if cur_link.from_socket != tex_socket:
+                    mat.node_tree.links.remove(cur_link)
+                    mat.node_tree.links.new(tex_socket, emissive_sock)
+                emissive_sock.default_value = factor_rgba
 
         alpha_sock = bsdf.inputs.get("Alpha")
-        if alpha_sock and alpha_sock.is_linked and float(alpha_sock.default_value) < 0.001:
-            alpha_sock.default_value = 1.0
+        if alpha_sock and alpha_sock.is_linked:
+            tex_socket, alpha_fac = _unwrap_scalar_multiply(alpha_sock)
+            if tex_socket is not None:
+                cur_link = alpha_sock.links[0]
+                if cur_link.from_socket != tex_socket:
+                    mat.node_tree.links.remove(cur_link)
+                    mat.node_tree.links.new(tex_socket, alpha_sock)
+                alpha_sock.default_value = max(0.0, min(1.0, alpha_fac))
+            elif float(alpha_sock.default_value) < 0.001:
+                alpha_sock.default_value = 1.0
 
 
 def _trace_image_nodes(socket, visited=None) -> list[str]:
@@ -429,11 +523,18 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
     pbr_ext_warned = False
 
     for mat in bpy.data.materials:
+        blend_method = str(getattr(mat, "blend_method", "OPAQUE"))
+        surface_render_method = str(getattr(mat, "surface_render_method", "DITHERED"))
+        backface_culling = bool(getattr(mat, "use_backface_culling", False))
         entry: dict = {
             "name": mat.name,
-            "use_backface_culling": bool(getattr(mat, "use_backface_culling", False)),
-            "blend_method": str(getattr(mat, "blend_method", "OPAQUE")),
+            "use_backface_culling": backface_culling,
+            "double_sided": not backface_culling,
+            "blend_method": blend_method,
+            "surface_render_method": surface_render_method,
             "alpha_threshold": float(getattr(mat, "alpha_threshold", 0.5)),
+            "is_transparent": False,
+            "is_alpha_clip": blend_method == "CLIP",
             "pbr": {},
             "textures": {},
         }
@@ -447,6 +548,14 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
                     sock = bsdf.inputs.get(sock_name)
                     if not sock:
                         return None
+                    if sock_name in ("Base Color", "Emission Color") and sock.is_linked:
+                        tex_s, fac = _unwrap_rgba_multiply(sock)
+                        if tex_s is not None:
+                            return [round(float(x), 4) for x in fac]
+                    if sock_name == "Alpha" and sock.is_linked:
+                        tex_s, fac = _unwrap_scalar_multiply(sock)
+                        if tex_s is not None:
+                            return round(float(fac), 4)
                     v = getattr(sock, "default_value", None)
                     if v is None:
                         return None
@@ -478,6 +587,17 @@ def inspect_materials_and_warnings(saved_tex_map: dict[str, str]) -> tuple[list[
                 normal_imgs = _trace_image_nodes(normal_sock) if normal_sock else []
                 if normal_imgs:
                     entry["textures"]["Normal"] = [saved_tex_map.get(n, n) for n in normal_imgs]
+
+                alpha_sock = bsdf.inputs.get("Alpha")
+                alpha_val = float(entry["pbr"].get("Alpha", 1.0))
+                alpha_linked = bool(alpha_sock and alpha_sock.is_linked)
+                if not entry["is_alpha_clip"]:
+                    entry["is_transparent"] = bool(
+                        blend_method == "BLEND"
+                        or surface_render_method == "BLENDED"
+                        or alpha_val < 0.999
+                        or alpha_linked
+                    )
 
                 # Warn on advanced glTF PBR extensions that FBX cannot preserve natively
                 coat = entry["pbr"].get("Coat Weight", 0.0) or 0.0
@@ -1150,6 +1270,7 @@ def main() -> int:
             "textures_dir": tex_dir_str,
             "extracted_texture_count": len(saved_tex_map),
             "material_manifest": manifest_path_str,
+            "materials": manifest,
             "stats": stats,
             "warnings": mat_warnings + export_warnings,
         }

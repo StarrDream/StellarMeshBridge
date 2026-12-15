@@ -39,7 +39,7 @@ from win_dnd import WinDropTarget
 
 APP_TITLE = "3D 模型高保真转换工具（GLB / GLTF → Unity / UE / Godot）"
 APP_REPO_NAME = "StellarMeshBridge"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.4.0"
 APP_AUTHOR = "小梦"
 APP_CONTACT_QQ = "2649933509"
 
@@ -488,7 +488,7 @@ def run_gui(initial_paths: list[Path]) -> int:
 
             self.chk_unity_animator = ttk.Checkbutton(
                 row4,
-                text="Unity 专属：自动生成默认 Animator + 预制体脚本（附带全部动画）",
+                text="Unity 专属：自动还原 PBR/透明特效材质 + 默认 Animator 与预制体脚本",
                 variable=self.var_unity_animator,
             )
             self.chk_unity_animator.pack(side="left")
